@@ -46,6 +46,8 @@ def budget(settings):
     declared=gguf_context(settings.get('model','')) if settings.get('provider')=='local' else None
     server=settings.get('serverContextLimit') or None
     requested=int(settings.get('contextLimit',8192))
-    caps=[x for x in (declared,server) if isinstance(x,int) and x>0]
-    return {'requested':requested,'modelWindow':declared,'serverLimit':server,'effective':min([requested]+caps),
+    profile=settings.get('runtimeProfiles',{}).get(settings.get('model',''),{}) if settings.get('provider')=='local' else {}
+    profile_cap=profile.get('contextCap')
+    caps=[x for x in (declared,server,profile_cap) if isinstance(x,int) and x>0]
+    return {'requested':requested,'profileLimit':profile_cap,'modelWindow':declared,'serverLimit':server,'effective':min([requested]+caps),
       'modelWindowSource':'GGUF metadata' if declared else 'unknown','memoryNotice':'Larger local context increases KV-cache memory; successful engine load is required. No memory guarantee.'}

@@ -121,6 +121,8 @@ class Features:
                 if (old/'model-library.json').exists(): shutil.copy2(old/'model-library.json',self.root/'model-library.json')
                 from local_models import LocalModels
                 self.local=LocalModels(self.root)
+                from harness import Journal
+                self.journal=Journal(self.root)
                 self.data=data; self.jobs={}; self.pending={}; self.responses={}; self.save()
             return {'backup':str(backup),'previousData':str(old),'notice':'Внешние папки отключены; выбери их снова. MCP выключены до явного включения.'}
     def search_web(self,query):

@@ -269,12 +269,59 @@ extension View {
         renderedWindow.contentView=renderedHost; renderedWindow.makeKeyAndOrderFront(nil)
         try await Task.sleep(nanoseconds:300_000_000)
         renderedHost.layoutSubtreeIfNeeded()
+        func messageTextViews(_ root: NSView) -> [QuoteTextView] {
+            (root as? QuoteTextView).map { [$0] } ?? root.subviews.flatMap { messageTextViews($0) }
+        }
+        let surfaces = messageTextViews(renderedHost)
+        try require(surfaces.count == 1, "entire Markdown response has one native selection surface")
+        let unified = surfaces[0]
+        try require(unified.string.contains("Заголовок") && unified.string.contains("Имя  |  Значение") && unified.string.contains("let x = 1") && unified.string.contains("Цитата"), "single text storage retains headings, table, code and quote")
+        // LaunchServices activation and SwiftUI menu routing settle asynchronously.
+        renderedWindow.makeKeyAndOrderFront(nil)
+        renderedWindow.makeMain()
+        NSApp.activate(ignoringOtherApps: true)
+        try await Task.sleep(nanoseconds:500_000_000)
+        renderedWindow.makeKeyAndOrderFront(nil)
+        renderedWindow.makeMain()
+        try require(renderedWindow.makeFirstResponder(unified), "response accepts keyboard focus")
+        report["selection_focus"] = ["active":NSApp.isActive, "canKey":renderedWindow.canBecomeKey, "key":NSApp.keyWindow?.windowNumber ?? -1, "expected":renderedWindow.windowNumber, "firstResponder":String(describing:renderedWindow.firstResponder), "target":String(describing:NSApp.target(forAction:#selector(NSText.selectAll(_:))))]
+        try require(NSApp.keyWindow === renderedWindow && renderedWindow.firstResponder === unified, "response window owns keyboard focus before shortcuts")
+        let selectAllKey = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:.command,timestamp:0,windowNumber:renderedWindow.windowNumber,context:nil,characters:"a",charactersIgnoringModifiers:"a",isARepeat:false,keyCode:0)!
+        try require(NSApp.mainMenu?.performKeyEquivalent(with:selectAllKey) == true, "Command-A routes through the native menu")
+        try require(unified.selectedRange().length == (unified.string as NSString).length, "Select All spans every Markdown section")
+        let copyKey = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:.command,timestamp:0,windowNumber:renderedWindow.windowNumber,context:nil,characters:"c",charactersIgnoringModifiers:"c",isARepeat:false,keyCode:8)!
+        try require(NSApp.mainMenu?.performKeyEquivalent(with:copyKey) == true, "Command-C routes through the native menu")
+        try require(NSPasteboard.general.string(forType: .string) == unified.string, "native Copy copies the entire rendered response")
+        let spanStart = (unified.string as NSString).range(of: "Заголовок").location
+        let spanEnd = NSMaxRange((unified.string as NSString).range(of: "Цитата"))
+        unified.setSelectedRange(NSRange(location: spanStart, length: spanEnd-spanStart))
+        unified.copySelection()
+        let copiedSpan = NSPasteboard.general.string(forType: .string) ?? ""
+        try require(copiedSpan.contains("Имя") && copiedSpan.contains("let x = 1") && copiedSpan.hasSuffix("Цитата"), "continuous native range copies across heading, table, code and quote")
+        var selectedQuote = ""
+        unified.quoteAction = { selectedQuote = $0 }; unified.quoteSelection()
+        try require(selectedQuote == copiedSpan, "quote preserves cross-section selection")
+        unified.setSelectedRange(NSRange(location:0,length:0))
+        let longSource = "BEGIN-FULL-RESPONSE\n" + String(repeating: "Абзац **жирный** и обычный текст.\n", count: 500) + "END-FULL-RESPONSE"
+        let longHost = NSHostingView(rootView: ChatMessageText(content:longSource).frame(width:580))
+        let longWindow = NSWindow(contentRect:NSRect(x:100,y:100,width:580,height:500),styleMask:[.titled],backing:.buffered,defer:false)
+        longWindow.contentView=longHost; longWindow.makeKeyAndOrderFront(nil)
+        try await Task.sleep(nanoseconds:200_000_000)
+        longHost.layoutSubtreeIfNeeded()
+        let longSurfaces = messageTextViews(longHost)
+        try require(longSource.count > 12000 && longSurfaces.count == 1, "long response above old truncation threshold has one surface")
+        let longText = longSurfaces[0]
+        longText.selectAll(nil); longText.copy(nil)
+        let longCopy = NSPasteboard.general.string(forType:.string) ?? ""
+        try require(longCopy.hasPrefix("BEGIN-FULL-RESPONSE") && longCopy.hasSuffix("END-FULL-RESPONSE") && longCopy.components(separatedBy:"Абзац").count == 501, "long response copied completely without truncation")
+        longWindow.orderOut(nil)
+        renderedWindow.makeKeyAndOrderFront(nil)
         guard let bitmap=renderedHost.bitmapImageRepForCachingDisplay(in:renderedHost.bounds) else { throw AppError(message:"Markdown bitmap missing") }
         renderedHost.cacheDisplay(in:renderedHost.bounds,to:bitmap)
         guard let png=bitmap.representation(using:.png,properties:[:]) else { throw AppError(message:"Markdown PNG missing") }
         try png.write(to:URL(fileURLWithPath:reportPath+"-markdown.png"))
         renderedWindow.orderOut(nil)
-        checks.append("block Markdown native view rendered to PNG")
+        checks.append("unified Markdown native view rendered to PNG")
         let richSource = "**Новости**\n[Источник](https://example.com/news?q=1) и *курсив*\nОбычный URL: https://example.org/page\n`https://code.example/path`"
         let rich = ChatMarkdown.render(richSource)
         try require(String(rich.characters).contains("Новости\nИсточник и курсив\n"), "Markdown labels and Cyrillic line breaks preserved")

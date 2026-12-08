@@ -88,6 +88,7 @@ final class QuoteTextView: NSTextView {
     var quoteAction: ((String) -> Void)?
     var wholeMessage = ""
     var lastFontSize = 0.0
+    var lastSource: String?
     var actionText: String {
         let range = selectedRange()
         return range.length > 0 ? (string as NSString).substring(with:range) : wholeMessage
@@ -111,14 +112,17 @@ struct SelectableMessageText: NSViewRepresentable {
     }
     func updateNSView(_ view:QuoteTextView,context:Context) {
         view.quoteAction=quote;view.wholeMessage=wholeMessage
-        let display = verbatim ? NSAttributedString(string:content) : NSAttributedString(ChatMarkdown.render(content))
-        if view.string != display.string || view.lastFontSize != fontSize {
-            view.lastFontSize=fontSize
-            let value=NSMutableAttributedString(attributedString:display)
-            value.addAttributes([.font:(verbatim ? NSFont.monospacedSystemFont(ofSize:fontSize,weight:.regular) : NSFont.systemFont(ofSize:fontSize)),.foregroundColor:NSColor.labelColor],range:NSRange(location:0,length:value.length))
+        if view.lastSource != content || view.lastFontSize != fontSize {
+            view.lastSource = content; view.lastFontSize = fontSize
+            let selection = view.selectedRange()
+            let value = verbatim ? NSAttributedString(string: content, attributes: [.font: NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular), .foregroundColor: NSColor.labelColor]) : UnifiedMessageRenderer.attributed(content, size: fontSize)
             view.textStorage?.setAttributedString(value)
+            // Streaming updates must not discard an existing selection.
+            let location = min(selection.location, value.length)
+            view.setSelectedRange(NSRange(location: location, length: min(selection.length, value.length-location)))
         }
     }
+
     func sizeThatFits(_ proposal:ProposedViewSize,nsView:QuoteTextView,context:Context) -> CGSize? {
         let width=max(50,proposal.width ?? 600)
         nsView.textContainer?.containerSize=NSSize(width:width,height:CGFloat.greatestFiniteMagnitude)
@@ -128,47 +132,59 @@ struct SelectableMessageText: NSViewRepresentable {
     }
 }
 
+// One attributed document, one native selection range, including tables and code.
+// Markdown blocks are formatting input only; never separate selectable views.
+enum UnifiedMessageRenderer {
+    static func attributed(_ source: String, size: Double) -> NSAttributedString {
+        let output = NSMutableAttributedString(string: "")
+        for (index, block) in MarkdownBlocks.parse(source).enumerated() {
+            if index > 0 { output.append(NSAttributedString(string: "\n")) }
+            var text = ""; var pointSize = size; var mono = false; var bold = false
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineBreakMode = .byWordWrapping
+            paragraph.paragraphSpacing = 4
+            switch block {
+            case .text(let value): text = value
+            case .heading(let level, let value): text = value; pointSize += Double(7-level); bold = true; paragraph.paragraphSpacingBefore = 4
+            case .quote(let value): text = value; paragraph.headIndent = 12; paragraph.firstLineHeadIndent = 12
+            case .code(_, let value): text = value; mono = true
+            case .table(let rows): text = rows.map { $0.joined(separator: "  |  ") }.joined(separator: "\n"); mono = true
+            case .rule: text = "────────────────────────"
+            }
+            let isCode: Bool
+            if case .code = block { isCode = true } else { isCode = false }
+            let inline = isCode ? AttributedString(text) : ChatMarkdown.render(text)
+            let value = NSMutableAttributedString(attributedString: NSAttributedString(inline))
+            let baseFont = mono ? NSFont.monospacedSystemFont(ofSize: pointSize, weight: .regular) : NSFont.systemFont(ofSize: pointSize, weight: bold ? .bold : .regular)
+            value.addAttributes([.font: baseFont, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph], range: NSRange(location: 0, length: value.length))
+            // Preserve inline emphasis after applying the user's chosen font size.
+            var offset = 0
+            for run in inline.runs {
+                let length = String(inline[run.range].characters).utf16.count
+                var font = baseFont
+                if let intent = run.inlinePresentationIntent {
+                    if intent.contains(.code) { font = .monospacedSystemFont(ofSize: pointSize, weight: .regular) }
+                    if intent.contains(.stronglyEmphasized) { font = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask) }
+                    if intent.contains(.emphasized) { font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask) }
+                }
+                value.addAttribute(.font, value: font, range: NSRange(location: offset, length: length))
+                offset += length
+            }
+            if isCode { value.addAttribute(.backgroundColor, value: NSColor.quaternaryLabelColor.withAlphaComponent(0.12), range: NSRange(location: 0, length: value.length)) }
+            output.append(value)
+        }
+        return output
+    }
+}
+
 struct ChatMessageText: View {
     let content: String
     var quote: ((String) -> Void)? = nil
     var quoteWhole: String? = nil
     @AppStorage("chatFontSize") private var fontSize = 14.0
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            ForEach(Array(MarkdownBlocks.parse(content).enumerated()), id: \.offset) { _, block in
-                blockView(block)
-            }
-        }.font(.system(size: fontSize)).tint(.accentColor).textSelection(.enabled)
-            .environment(\.openURL, OpenURLAction { url in ChatMarkdown.safeURL(url) ? .systemAction : .discarded })
-    }
-    @ViewBuilder func blockView(_ block: MarkdownBlock) -> some View {
-        switch block {
-        case .text(let text): SelectableMessageText(content: text.isEmpty ? " " : text, wholeMessage: quoteWhole ?? content, fontSize: fontSize, quote: quote)
-        case .heading(let level, let text): SelectableMessageText(content:text,wholeMessage:quoteWhole ?? content,fontSize:fontSize+Double(7-level),quote:quote).padding(.top,4)
-        case .quote(let text): HStack { Rectangle().fill(Color.secondary).frame(width: 3); SelectableMessageText(content:text,wholeMessage:quoteWhole ?? content,fontSize:fontSize,quote:quote) }.fixedSize(horizontal: false, vertical: true).padding(.leading, 6)
-        case .rule: Divider().padding(.vertical, 4)
-        case .code(let language, let code):
-            VStack(alignment: .leading, spacing: 4) {
-                HStack { Text(language.isEmpty ? L("Код", "Code") : language).font(.caption); Spacer(); Button(L("Копировать", "Copy")) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(code, forType: .string) }.font(.caption) }
-                ScrollView(.horizontal) { SelectableMessageText(content:code,wholeMessage:quoteWhole ?? content,fontSize:fontSize,quote:quote,verbatim:true).frame(minWidth:400) }
-            }.padding(10).background(Color.primary.opacity(0.06)).cornerRadius(6)
-        case .table(let rows):
-            ScrollView(.horizontal) {
-                Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
-                    ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
-                        GridRow {
-                            ForEach(0..<(rows.map { $0.count }.max() ?? 0), id: \.self) { column in
-                                SelectableMessageText(content:column < row.count ? row[column] : "",wholeMessage:quoteWhole ?? content,fontSize:fontSize,quote:quote)
-                                    .fontWeight(rowIndex == 0 ? .semibold : .regular)
-                                    .frame(minWidth: 90, maxWidth: 260, alignment: .leading).padding(7)
-                                    .background(Color.primary.opacity(rowIndex == 0 ? 0.1 : 0.03))
-                                    .border(Color.secondary.opacity(0.25), width: 0.5)
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        SelectableMessageText(content: content, wholeMessage: quoteWhole ?? content, fontSize: fontSize, quote: quote)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -247,6 +263,7 @@ struct Artifact: Codable { var name: String; var path: String; var bytes: Int64 
 struct ChatMessage: Codable {
     var artifacts: [Artifact]?; var role: String; var content: String; var streaming: Bool?
     var reasoning: String?
+    var timestamp: Double?
     var displayText: String?; var attachments: [ComposerAttachment]?
     var visibleText: String { role == "user" ? (displayText ?? content) : content }
     var quoteText: String { visibleText + (attachments ?? []).map { L("\n[Файл: \($0.name)]", "\n[File: \($0.name)]") }.joined() }
@@ -870,10 +887,10 @@ struct MainView: View {
                                 ForEach(visibleMessages, id: \.offset) { index, message in
                                     if message.role != "tool" {
                                         VStack(alignment: .leading, spacing: 6) {
-                                            Text(message.role == "user" ? L("Ты", "You") : "inij").font(.caption.bold()).foregroundStyle(.secondary)
+                                            HStack { Text(message.role == "user" ? L("Ты", "You") : "inij").font(.caption.bold()).foregroundStyle(.secondary); if let timestamp=message.timestamp { Text(Date(timeIntervalSince1970:timestamp),style:.time).font(.caption).foregroundStyle(.secondary) } }
                                             if message.visibleText.count > 12000 { Button(L("Открыть полный текст…", "Open full text…")) { model.showFullText(message.visibleText) } }
                                             if !message.visibleText.isEmpty || message.streaming == true {
-                                                ChatMessageText(content: message.visibleText.count > 12000 ? String(message.visibleText.prefix(1200))+L("\n\n[Большое сообщение: показано начало. Полный текст сохранён и обрабатывается целиком.]", "\n\n[Large message: showing the beginning. Full text is saved and processed.]") : (message.visibleText.isEmpty ? "…" : message.visibleText), quote: { quoteMessage($0) }, quoteWhole: message.quoteText)
+                                                ChatMessageText(content: message.visibleText.isEmpty ? "…" : message.visibleText, quote: { quoteMessage($0) }, quoteWhole: message.quoteText)
                                                     .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                                             }
                                             if let reasoning = message.reasoning, !reasoning.isEmpty { DisclosureGroup(L("Ход работы модели", "Model progress")) { Text(reasoning).textSelection(.enabled) } }
@@ -1470,48 +1487,98 @@ struct ExploreView: View {
     @State private var notice = ""
     @State var tab = 0
     var body: some View {
-        VStack(alignment:.leading,spacing:12) {
-            HStack { Text(L("Модели", "Models")).font(.title2); Spacer(); if !embedded { Button(L("Закрыть", "Close")) { model.exploreShown=false } } }
-            HStack { TextField(L("Поиск моделей в Hugging Face", "Search models on Hugging Face"),text:$query).onSubmit(search); Button(L("Найти", "Search"),action:search).disabled(busy); Button(L("Открыть GGUF…", "Open GGUF…"),action:browse) }
-            HStack(alignment:.top,spacing:12) {
-                VStack(alignment:.leading) {
-                    Text(L("Поиск совместимых GGUF", "Compatible GGUF search")).font(.headline)
-                    List(results) { item in
-                        Button { select(item.id) } label: { VStack(alignment:.leading) { Text(item.id).lineLimit(2); Text(item.task == "unknown" ? L("Назначение не указано", "Purpose not specified") : item.task).font(.caption) } }.buttonStyle(.plain)
-                    }.frame(minHeight:110,maxHeight:180)
-                    Text(repo.isEmpty ? L("Выбери модель слева", "Select a model on the left") : repo).font(.caption).lineLimit(2)
-                    List(files) { file in
-                        VStack(alignment:.leading) { Text(file.name).lineLimit(2); Text(size(file.size)+" · "+fit(file.size)).font(.caption); Button(L("Скачать", "Download")) { download(file) }.disabled(busy) }
-                    }
-                }.frame(maxWidth:.infinity)
-                Divider()
-                VStack(alignment:.leading) {
-                    HStack { Text(L("Скачанные модели", "Downloaded models")).font(.headline); Spacer(); Button(L("Обновить", "Refresh"),action:loadLibrary) }
-                    List(library.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }) { item in
-                        VStack(alignment:.leading,spacing:6) {
-                            Text(item.name).lineLimit(2)
-                            Text(libraryDescription(item)).font(.caption)
+        VStack(alignment:.leading,spacing:16) {
+            HStack { Text(L("Модели", "Models")).font(.title2.bold()); Spacer(); if !embedded { Button(L("Закрыть", "Close")) { model.exploreShown=false } } }
+            Picker("",selection:$tab) {
+                Text(L("Каталог", "Catalog")).tag(0)
+                Text(L("На компьютере", "On this Mac")).tag(1)
+                Text(L("Скачивания", "Downloads")+" (\(model.snapshot?.downloads?.count ?? 0))").tag(2)
+            }.pickerStyle(.segmented)
+            if tab == 0 {
+                HStack { TextField(L("Поиск моделей в Hugging Face", "Search models on Hugging Face"),text:$query).onSubmit(search); Button(L("Найти", "Search"),action:search).disabled(busy); Button(L("Открыть GGUF…", "Open GGUF…"),action:browse) }
+                GeometryReader { geo in
+                    if geo.size.width >= 850 {
+                        HStack(alignment:.top,spacing:20) {
+                            resultList.frame(width:geo.size.width * 0.38)
+                            Divider()
+                            fileList.frame(maxWidth:.infinity)
+                        }
+                    } else if repo.isEmpty { resultList }
+                    else { VStack(alignment:.leading,spacing:12) { Button(L("← К результатам", "← Back to results")) { repo="";files=[] };fileList } }
+                }
+            } else if tab == 1 {
+                HStack { Text(L("Скачанные модели", "Downloaded models")).font(.headline); Spacer(); Button(L("Обновить", "Refresh"),action:loadLibrary) }
+                ScrollView { LazyVStack(alignment:.leading,spacing:14) {
+                    ForEach(library) { item in
+                        VStack(alignment:.leading,spacing:8) {
+                            Text(item.name).font(.headline).fixedSize(horizontal:false,vertical:true)
+                            Text(libraryDescription(item)).font(.callout).foregroundStyle(.secondary)
                             HStack { if item.kind != "image" { Button(L("Загрузить в память", "Load into memory")) { load(item.path) }.disabled(model.running) }; Button(L("Удалить…", "Delete…")) { model.deleteModel(item.path) { loadLibrary() } }.disabled(model.running || busy).accessibilityIdentifier("model.delete").smokeControl("model.delete") }
-                        }.padding(.vertical,4)
+                        }.padding(16).frame(maxWidth:.infinity,alignment:.leading).background(Color.primary.opacity(0.05)).cornerRadius(12)
                     }
-                }.frame(maxWidth:.infinity)
+                } }
+            } else {
+                ScrollView { LazyVStack(alignment:.leading,spacing:16) {
+                    ForEach(model.snapshot?.downloads ?? []) { d in
+                        let downloadedSize = size(d.bytes)
+                        let totalSize = size(d.total)
+                        let downloadStatus = status(d.status)
+                        let downloadSummary = "\(downloadedSize) / \(totalSize) · \(downloadStatus)"
+                        VStack(alignment:.leading,spacing:8) {
+                            Text(d.file).font(.headline).fixedSize(horizontal:false,vertical:true)
+                            ProgressView(value:Double(d.bytes),total:Double(max(d.total,d.bytes,1)))
+                            HStack { Text(downloadSummary).font(.callout)
+                                if d.status == "downloading" { Button(L("Пауза", "Pause")) { control(d.id,"pause") } }
+                                if ["paused","error","cancelled"].contains(d.status) { Button(L("Продолжить", "Resume")) { control(d.id,"resume") } }
+                                if d.status != "complete" && d.status != "verifying" { Button(L("Отменить", "Cancel")) { control(d.id,"cancel") } }
+                            }
+                            if !d.error.isEmpty { Text(d.error).foregroundStyle(.secondary) }
+                        }.padding(16).background(Color.primary.opacity(0.05)).cornerRadius(12)
+                    }
+                    if (model.snapshot?.downloads ?? []).isEmpty { Text(L("Пока нет скачиваний", "No downloads yet")).foregroundStyle(.secondary) }
+                } }
             }
-            Text(L("Скачивания", "Downloads")).font(.headline)
-            ScrollView { VStack(alignment:.leading) { ForEach(model.snapshot?.downloads ?? []) { d in
-                VStack(alignment:.leading,spacing:4) {
-                    Text(d.file).lineLimit(1); ProgressView(value:Double(d.bytes),total:Double(max(d.total,d.bytes,1)))
-                    HStack { Text(size(d.bytes)+" / "+size(d.total)+" · "+status(d.status)).font(.caption)
-                        if d.status == "downloading" { Button(L("Пауза", "Pause")) { control(d.id,"pause") } }
-                        if ["paused","error","cancelled"].contains(d.status) { Button(L("Продолжить", "Resume")) { control(d.id,"resume") } }
-                        if d.status != "complete" && d.status != "verifying" { Button(L("Отменить", "Cancel")) { control(d.id,"cancel") } }
-                    }
-                    if !d.error.isEmpty { Text(d.error).font(.caption) }
-                }.padding(.vertical,4)
-            } } }.frame(maxHeight:130)
             if busy { ProgressView().controlSize(.small) }
-            Text(notice).font(.caption).lineLimit(3).textSelection(.enabled)
-        }.padding(20).frame(width:embedded ? nil : 900,height:embedded ? nil : 680).modifier(AppTheme()).tint(.gray).accentColor(.gray).buttonStyle(MonochromeButton())
+            if !notice.isEmpty { Text(notice).font(.callout).textSelection(.enabled) }
+        }.padding(20).frame(minWidth:600,minHeight:480).frame(width:embedded ? nil : 960,height:embedded ? nil : 720).modifier(AppTheme()).tint(.gray).accentColor(.gray).buttonStyle(MonochromeButton())
         .onAppear(perform:loadLibrary).onChange(of:model.snapshot?.downloads?.filter { $0.status == "complete" }.count) { _ in loadLibrary() }
+    }
+    var resultList: some View {
+        ScrollView { LazyVStack(alignment:.leading,spacing:12) {
+            Text(L("Результаты поиска", "Search results")).font(.headline)
+            ForEach(results) { item in
+                Button { select(item.id) } label: {
+                    VStack(alignment:.leading,spacing:6) {
+                        Text(item.id.components(separatedBy:"/").last ?? item.id).font(.headline).fixedSize(horizontal:false,vertical:true)
+                        Text(item.id.components(separatedBy:"/").first ?? "").font(.callout).foregroundStyle(.secondary)
+                    }.padding(16).frame(maxWidth:.infinity,alignment:.leading).background(Color.primary.opacity(repo == item.id ? 0.12 : 0.05)).cornerRadius(12)
+                }.buttonStyle(.plain)
+            }
+            if results.isEmpty { Text(L("Введи название модели в строке поиска", "Enter a model name above")).foregroundStyle(.secondary) }
+        } }
+    }
+    var fileList: some View {
+        ScrollView { LazyVStack(alignment:.leading,spacing:14) {
+            if repo.isEmpty { Text(L("Выбери модель в результатах", "Select a model from the results")).foregroundStyle(.secondary) }
+            else {
+                Text(repo.components(separatedBy:"/").last ?? repo).font(.title3.bold()).fixedSize(horizontal:false,vertical:true)
+                HStack { Text(repo.components(separatedBy:"/").first ?? "").foregroundStyle(.secondary); Spacer(); Button(L("Копировать ID", "Copy ID")) { NSPasteboard.general.clearContents();NSPasteboard.general.setString(repo,forType:.string) } }
+                ForEach(files) { file in
+                    VStack(alignment:.leading,spacing:10) {
+                        HStack { Text(quantization(file.name)).font(.title3.bold());Spacer();Text(size(file.size)).font(.headline) }
+                        Text(file.name).font(.callout).fixedSize(horizontal:false,vertical:true).textSelection(.enabled)
+                        Text(fit(file.size)).font(.callout).foregroundStyle(.secondary)
+                        Button(L("Скачать ", "Download ")+quantization(file.name)) { download(file) }.disabled(busy)
+                    }.padding(16).frame(maxWidth:.infinity,alignment:.leading).background(Color.primary.opacity(0.06)).cornerRadius(12)
+                }
+                if files.isEmpty && !busy { Text(L("Нет доступных GGUF-файлов", "No GGUF files available")).foregroundStyle(.secondary) }
+            }
+        } }
+    }
+    func quantization(_ name:String) -> String {
+        let upper=name.uppercased()
+        if let range=upper.range(of:"(?:IQ|Q)[0-9]+(?:_[A-Z0-9]+)*|BF16|F16|F32",options:.regularExpression) { return String(upper[range]) }
+        return "GGUF"
     }
     func libraryDescription(_ item: LocalLibraryModel) -> String {
         let kind=item.kind == "image" ? L("Изображения", "Images") : L("Текст", "Text")
@@ -1526,7 +1593,7 @@ struct ExploreView: View {
     }
     func status(_ s:String)->String { ["downloading":L("скачивание", "downloading"),"paused":L("пауза", "paused"),"error":L("ошибка", "error"),"complete":L("готово", "done"),"verifying":L("проверка файла", "verifying file"),"cancelled":L("отменено", "cancelled"),"cancelling":L("отмена", "cancelling")][s] ?? s }
     func search() {
-        busy=true; notice=""
+        busy=true; notice="";repo="";files=[]
         Task { defer { busy=false }; do {
             let r=try await model.api("/explore/search",["query":query]); results=(r["models"] as? [[String:Any]] ?? []).compactMap { v in guard let id=v["id"] as? String else{return nil};return CatalogModel(id:id,downloads:v["downloads"] as? Int ?? 0,task:v["task"] as? String ?? "unknown") }
             if results.isEmpty { notice=L("Модели не найдены", "No models found") }

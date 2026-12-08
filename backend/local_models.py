@@ -24,11 +24,25 @@ def gguf_info(path):
     size=p.stat().st_size
     return {'path':str(p),'name':p.stem,'size':size}
 
+def model_load_error(log):
+    """Classify an observed runtime failure; never guess OOM from a generic load error."""
+    match=re.search(r"unknown pre-tokenizer type:\s*['\"]([^'\"]+)['\"]",log,re.I)
+    if match:
+        return ('Встроенный движок не поддерживает предтокенизатор «'+match.group(1)+
+                '» этой модели. Обнови Иний до версии с поддержкой модели. '
+                'Смена квантования не устраняет эту ошибку.')
+    match=re.search(r"unknown model architecture:\s*['\"]?([^'\"\s]+)",log,re.I)
+    if match:
+        return 'Встроенный движок не поддерживает архитектуру «'+match.group(1)+'». Нужна версия Иния с поддержкой этой модели.'
+    if re.search(r'out of memory|outofmemory|insufficient memory|cannot allocate memory|failed to allocate|not enough memory',log,re.I):
+        return 'Движку не удалось выделить память для модели. Уменьши контекст или выбери меньшую модель/квантизацию. '+log[-500:]
+    return 'Не удалось загрузить модель. Подробности движка: '+log[-700:]
+
 class LocalModels:
     def __init__(self,root):
         self.root=pathlib.Path(root); self.folder=self.root/'models'; self.folder.mkdir(exist_ok=True)
         self.lock=threading.RLock(); self.process=None; self.log=None; self.port=0
-        self.key=secrets.token_hex(32); self.generation=0; self.loaded_context=0
+        self.key=secrets.token_hex(32); self.generation=0; self.loaded_context=0; self.profiles={}; self.loaded_profile=None
         self.state={'status':'idle','path':'','error':''}; self.downloads={}; self.known=[]
         self.index=self.root/'model-library.json'
         try:
@@ -45,7 +59,10 @@ class LocalModels:
             tmp.write_text(json.dumps({'known':self.known,'downloads':list(self.downloads.values())},ensure_ascii=False))
             os.replace(tmp,self.index)
     def snapshot(self):
-        with self.lock: return dict(self.state),[dict(d) for d in self.downloads.values()]
+        with self.lock:
+            if self.state['status']=='ready' and self.process is not None and self.process.poll() is not None:
+                self.fail('Движок модели завершился; требуется повторная загрузка.')
+            return dict(self.state),[dict(d) for d in self.downloads.values()]
     def library(self):
         paths=set(self.known)|{str(p) for p in self.folder.rglob('*.gguf')}
         out=[]
@@ -66,7 +83,9 @@ class LocalModels:
     def load(self,path,context=8192):
         info=gguf_info(path); path=info['path']
         from context_budget import budget
-        context=budget({'provider':'local','model':path,'contextLimit':context})['effective']
+        from harness import runtime_profile
+        profile=runtime_profile(self.profiles.get(path))
+        context=budget({'provider':'local','model':path,'contextLimit':context,'runtimeProfiles':self.profiles})['effective']
         try: memory=os.sysconf('SC_PAGE_SIZE')*os.sysconf('SC_PHYS_PAGES')
         except (ValueError,OSError): memory=0
         # macOS sysconf may not expose PHYS_PAGES; sysctl provides physical RAM.
@@ -74,14 +93,16 @@ class LocalModels:
             memory=int(subprocess.check_output(['/usr/sbin/sysctl','-n','hw.memsize']))
         if memory and info['size']>memory*.85: raise ValueError('Файл модели слишком велик для памяти Mac. Выбери меньшую модель или квантизацию.')
         with self.lock:
-            if self.state['status'] in ('loading','ready') and self.state['path']==path and self.loaded_context==context:
+            if self.state['status'] in ('loading','ready') and self.state['path']==path and self.loaded_context==context and self.loaded_profile==profile:
                 if self.state['status']=='loading' or (self.process is not None and self.process.poll() is None): return
-            self.close(); self.loaded_context=context; token=self.generation
+            self.close(); self.loaded_context=context; self.loaded_profile=profile; token=self.generation
             if path not in self.known: self.known.append(path)
             self.load_started=time.monotonic()
             self.persist(); self.state={'status':'loading','path':path,'error':'','size':info['size']}
-            threading.Thread(target=self._load,args=(path,context,token),daemon=True).start()
-    def _load(self,path,context,token):
+            threading.Thread(target=self._load,args=(path,context,token,profile),daemon=True).start()
+    def _load(self,path,context,token,profile=None):
+        from harness import runtime_profile
+        profile=runtime_profile(profile)
         try:
             binary=pathlib.Path(__file__).resolve().parent.parent/'llama'/'llama-server'
             if not binary.is_file(): raise ValueError('Встроенный движок отсутствует. Переустанови полный дистрибутив приложения.')
@@ -90,21 +111,33 @@ class LocalModels:
                 if token!=self.generation:return
                 self.log=(self.root/'model-runtime.log').open('wb')
                 args=[str(binary),'-m',path,'--host','127.0.0.1','--port',str(port),'--api-key',self.key,
-                      '-c',str(context),'-ngl','99','--parallel','1','--jinja','--alias','local-model','--no-webui']
+                      '-c',str(context),'-b',str(profile['batch']),'-ub',str(profile['ubatch']),'--parallel','1','--jinja','--alias','local-model','--no-webui']
+                if profile['gpuLayers'] is not None: args+=['-ngl',str(profile['gpuLayers'])]
+                self.state['runtimeProfile']=dict(profile)
                 self.process=subprocess.Popen(args,stdout=self.log,stderr=subprocess.STDOUT,cwd=str(self.root))
                 proc=self.process; self.port=port
             for _ in range(900):
                 with self.lock:
                     if token!=self.generation:return
                 if proc.poll() is not None:
-                    tail=(self.root/'model-runtime.log').read_text(errors='replace')[-1800:]
-                    raise ValueError('Не удалось загрузить модель: архитектура/файл не поддержаны или недостаточно памяти. '+tail[-700:])
+                    tail=(self.root/'model-runtime.log').read_text(errors='replace')[-16000:]
+                    raise ValueError(model_load_error(tail))
                 try:
                     req=urllib.request.Request(f'http://127.0.0.1:{port}/health',headers={'Authorization':'Bearer '+self.key})
                     with urllib.request.urlopen(req,timeout=1) as r:
                         if r.status==200:
+                            # Health only proves HTTP readiness. Exercise the graph before advertising ready.
+                            tail=(self.root/'model-runtime.log').read_text(errors='replace')[-16000:]
+                            if re.search(r'outofmemory|out of memory|insufficient memory|backend is in error',tail,re.I):
+                                raise RuntimeError(model_load_error(tail))
+                            probe=urllib.request.Request(f'http://127.0.0.1:{port}/completion',data=json.dumps({'prompt':'Hello','n_predict':1,'stream':False,'temperature':0}).encode(),headers={'Authorization':'Bearer '+self.key,'Content-Type':'application/json'})
+                            try:
+                                with urllib.request.urlopen(probe,timeout=60) as response:
+                                    result=json.load(response)
+                                if result.get('error') or not isinstance(result.get('content'),str): raise RuntimeError('Проверочный запрос движка не выполнен')
+                            except Exception as e: raise RuntimeError('Движок загрузился, но проверка генерации не пройдена: '+str(e)[:300]) from e
                             with self.lock:
-                                if token==self.generation:self.state.update(status='ready',error='',loadSeconds=time.monotonic()-self.load_started)
+                                if token==self.generation:self.state.update(status='ready',generationVerified=True,error='',loadSeconds=time.monotonic()-self.load_started)
                             return
                 except (OSError,ValueError):pass
                 time.sleep(.5)
@@ -113,6 +146,10 @@ class LocalModels:
             with self.lock:
                 if token==self.generation:
                     self.close(); self.state={'status':'error','path':path,'error':str(e)[:1000]}
+    def fail(self,error):
+        with self.lock:
+            path=self.state.get('path',''); self.close()
+            self.state={'status':'error','path':path,'error':str(error)[:1000],'generationVerified':False}
     def endpoint(self,path,context,stop):
         self.load(path,context)
         for _ in range(4600):

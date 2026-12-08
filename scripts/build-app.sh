@@ -25,10 +25,10 @@ python_bin="$app/Contents/Resources/python/bin/python3"
 rm -f "$app/Contents/Resources/python/bin/vba_extract.py"
 "$python_bin" -I -B -m unittest discover -s tests -v
 # Pin a verified upstream llama.cpp Metal build. Everything is bundled in .app.
-llama_archive="$PWD/build/cache/llama-b12475-macos-arm64.tar.gz"
+llama_archive="$PWD/build/cache/llama-b13007-macos-arm64.tar.gz"
 curl --fail --location --connect-timeout 20 --max-time 300 --speed-time 30 --speed-limit 1024 \
-  'https://github.com/ggml-org/llama.cpp/releases/download/b12475/llama-b12475-bin-macos-arm64.tar.gz' -o "$llama_archive"
-[[ "$(shasum -a 256 "$llama_archive" | cut -d ' ' -f 1)" == fdb6f35a513b200ae457b72796f8b543566f2a15c2e3e0347dca4d6cc110a086 ]] || { echo 'ERROR: llama checksum mismatch'; exit 1; }
+  'https://github.com/ggml-org/llama.cpp/releases/download/b13007/llama-b13007-bin-macos-arm64.tar.gz' -o "$llama_archive"
+[[ "$(shasum -a 256 "$llama_archive" | cut -d ' ' -f 1)" == 0b1f700ab0f40d4f147078c601a772503c4b70c02e93bff38b697917c6bbb60d ]] || { echo 'ERROR: llama checksum mismatch'; exit 1; }
 mkdir -p "$app/Contents/Resources/llama"
 tar -xzf "$llama_archive" --strip-components=1 -C "$app/Contents/Resources/llama"
 # Remove upstream developer/sample utilities, not runtime dependencies.
@@ -71,11 +71,11 @@ stage="$PWD/build/dmg-stage"
 mkdir -p "$stage"
 ditto "$app" "$stage/Inij.app"
 [[ -L "$stage/Applications" ]] || ln -s /Applications "$stage/Applications"
-hdiutil create -volname 'Inij' -srcfolder "$stage" -ov -format UDZO "$PWD/dist/Inij-0.3.8-arm64.dmg"
+hdiutil create -volname 'Inij' -srcfolder "$stage" -ov -format UDZO "$PWD/dist/Inij-0.4.5-arm64.dmg"
 if [[ -n "${NOTARY_PROFILE:-}" ]]; then
-  xcrun notarytool submit "$PWD/dist/Inij-0.3.8-arm64.dmg" --keychain-profile "$NOTARY_PROFILE" --wait
-  xcrun stapler staple "$PWD/dist/Inij-0.3.8-arm64.dmg"
+  xcrun notarytool submit "$PWD/dist/Inij-0.4.5-arm64.dmg" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun stapler staple "$PWD/dist/Inij-0.4.5-arm64.dmg"
 fi
-"$python_bin" -I -B scripts/verify_installer.py "$PWD/dist/Inij-0.3.8-arm64.dmg" "$PWD/build/installed-smoke.json"
-shasum -a 256 "$PWD/dist/Inij-0.3.8-arm64.dmg"
+"$python_bin" -I -B scripts/verify_installer.py "$PWD/dist/Inij-0.4.5-arm64.dmg" "$PWD/build/installed-smoke.json"
+shasum -a 256 "$PWD/dist/Inij-0.4.5-arm64.dmg"
 echo 'Release built; packaged/installed LaunchServices smoke and post-launch signatures passed. Ad-hoc build is not notarized.'

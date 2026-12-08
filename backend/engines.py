@@ -68,7 +68,9 @@ class EngineManager:
         if action not in ('load','unload'): raise ValueError('Неизвестное действие движка')
         if s['provider']=='openai': raise ValueError('Совместимый API не задаёт управление загрузкой. Моделью управляет сервер.')
         if s['provider']=='local':
-            if action=='load': self.store.local.load(s['model'],s['contextLimit'])
+            if action=='load':
+                self.store.local.profiles=s.get('runtimeProfiles',{})
+                self.store.local.load(s['model'],s['contextLimit'])
             else: self.store.local.close()
             return
         base=validate_endpoint(s['baseURL'],s['mode'],s['provider']); start=time.monotonic()
