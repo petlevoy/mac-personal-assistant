@@ -10,16 +10,20 @@ class LocalImageTests(unittest.TestCase):
         self.root=pathlib.Path(self.tmp.name)
         self.store=Store(self.root/'data'); self.addCleanup(self.store.local.close)
         self.pid=self.store.data['projects'][0]['id']; self.cid=self.store.project(self.pid)['chats'][0]['id']
-        self.model=self.root/'image.gguf'; self.model.write_bytes(b'GGUF'+struct.pack('<I',3)+b'fixture')
+        self.model=self.root/'image.safetensors'; self.write_tensors(self.model,['model.diffusion_model.input_blocks.0.0.weight','first_stage_model.decoder.conv_in.weight','cond_stage_model.transformer.text_model.embeddings.token_embedding.weight'])
         self.settings={**self.store.data['settings'],'imageEnabled':True,'imageProvider':'local','imageLocalModel':str(self.model),'mode':'offline'}
         self.script=self.root/'engine.py'; self.script.write_text('import sys,pathlib\np=pathlib.Path(sys.argv[sys.argv.index("-o")+1]); p.write_bytes(b"\\x89PNG\\r\\n\\x1a\\nfixture")\n')
         self.job={'id':'test','projectID':self.pid,'stop':threading.Event(),'directImage':True}
         self.commands=[]; self.children=[]
+    def write_tensors(self,path,names):
+        header=json.dumps({name:{'dtype':'F32','shape':[1],'data_offsets':[i*4,i*4+4]} for i,name in enumerate(names)}).encode()
+        path.write_bytes(struct.pack('<Q',len(header))+header+b'\0'*(4*len(names)))
     def runner(self):
         import contextlib
         stack=contextlib.ExitStack()
         stack.enter_context(patch('local_images.runtime_binary',return_value=self.script))
         stack.enter_context(patch('local_images.platform.system',return_value='Darwin'))
+        stack.enter_context(patch('local_images.platform.platform',return_value='Darwin-test'))
         stack.enter_context(patch('local_images.platform.mac_ver',return_value=('26.6',(),'')))
         original=pathlib.Path.is_file
         stack.enter_context(patch.object(pathlib.Path,'is_file',lambda p: True if str(p)=='/usr/bin/sandbox-exec' else original(p)))
@@ -59,6 +63,7 @@ class LocalImageTests(unittest.TestCase):
         with self.runner():
             with self.assertRaisesRegex(ValueError,'код 2'): self.store.execute(self.job,'generate_image',{'prompt':'a tree'},self.settings)
         self.assertFalse(list(pathlib.Path(self.store.project(self.pid)['workspace']).iterdir()))
+        self.assertIn('incompatible checkpoint',(self.store.root/'image-runtime.log').read_text())
     def test_settings_persist_and_bad_values_rejected(self):
         self.store.update_settings({**self.settings,'imageSteps':1,'imageCFG':1,'imageCompute':'cpu'})
         restored=Store(self.store.root); self.addCleanup(restored.local.close)
@@ -66,7 +71,7 @@ class LocalImageTests(unittest.TestCase):
         for values in ({'imageWidth':999},{'imageSteps':0},{'imageCFG':99},{'imageProvider':'anything'},{'imageCompute':'remote'}):
             with self.assertRaises(ValueError): self.store.update_settings(values)
     def test_reject_text_gguf_and_split_safetensors(self):
-        self.model.write_bytes(b'GGUF'+struct.pack('<I',3)+b'token_embd.weight')
+        self.write_tensors(self.model,['token_embd.weight'])
         with self.assertRaisesRegex(ValueError,'текстовая'): local_images.model_file(str(self.model))
         safefile=self.root/'unet.safetensors'; header=json.dumps({'conv_in.weight':{}}).encode()
         safefile.write_bytes(struct.pack('<Q',len(header))+header)

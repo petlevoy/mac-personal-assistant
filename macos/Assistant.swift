@@ -4,6 +4,7 @@ import WebKit
 import Security
 import PDFKit
 import Vision
+import ImageIO
 import UniformTypeIdentifiers
 
 func L(_ russian: String, _ english: String) -> String { Locale.preferredLanguages.first?.lowercased().hasPrefix("ru") == true ? russian : english }
@@ -192,6 +193,7 @@ struct ComposerAttachment: Codable, Identifiable {
     var id: String
     var name: String
     var text: String
+    var imagePath: String? = nil
 }
 
 // Isolated suite in smoke tests; production drafts persist across restarts.
@@ -249,8 +251,10 @@ enum ChatTranscript {
 }
 
 struct Settings: Codable {
+    var visionEnabled: Bool?; var visionModel: String?; var visionProjector: String?; var visionContext: Int?
     var imageEnabled: Bool?; var imageBaseURL: String?; var imageModel: String?
     var imageProvider: String?; var imageLocalModel: String?; var imageCompute: String?
+    var imageArchitecture: String?; var imageClipL: String?; var imageT5XXL: String?; var imageVAE: String?; var imageGuidance: Double?; var imageRefinePrompt: Bool?
     var imageWidth: Int?; var imageHeight: Int?; var imageSteps: Int?; var imageCFG: Double?
     var mode: String; var provider: String; var baseURL: String; var model: String
     var thermalEnabled: Bool?; var thermalLimit: Double?
@@ -286,6 +290,10 @@ struct Job: Codable, Identifiable {
     var progress: String?
     var id: String; var projectID: String; var chatID: String; var status: String; var error: String; var newChatID: String?
 }
+struct PersistentTask: Codable, Identifiable {
+    var id: String; var projectID: String; var chatID: String; var status: String; var title: String
+    var rounds: Int; var cycle: Int; var error: String; var resumable: Bool
+}
 struct Pending: Codable, Identifiable {
     var id: String; var projectID: String; var kind: String; var tool: String?
     var oneTimeOnly: Bool?
@@ -300,6 +308,7 @@ struct EngineSnapshot: Codable { var provider: String; var model: String; var st
 struct Thermal: Codable { var cpu: Double?; var gpu: Double?; var state: Int; var limited: Bool }
 struct Permissions: Codable { var all: Bool; var tools: [String] }
 struct Snapshot: Codable {
+    var tasks: [PersistentTask]?
     var projectsRoot: String?
     var contextBudget: [String: JSONValue]?
     var permissions: Permissions?
@@ -582,7 +591,11 @@ struct BrowserView: NSViewRepresentable {
         guard canSend else { return }
         let draftText = draft; let pid = projectID; let cid = chatID
         let sentAttachments = attachments
-        let files = sentAttachments.map { ["id":$0.id,"name":$0.name,"text":$0.text] }
+        let files: [[String:String]] = sentAttachments.map { file in
+            var value = ["id":file.id,"name":file.name,"text":file.text]
+            if let path=file.imagePath { value["imagePath"]=path }
+            return value
+        }
         sending = true
         perform {
             defer { self.sending = false }
@@ -634,6 +647,10 @@ struct BrowserView: NSViewRepresentable {
             let d = try JSONSerialization.data(withJSONObject: r["messages"] ?? [], options: [.prettyPrinted, .sortedKeys])
             self.contextText = String(data: d, encoding: .utf8) ?? ""; self.contextShown = true
         }
+    }
+    func resumeTask(_ id: String) {
+        seenJobs.remove(id)
+        perform { _ = try await self.api("/task/resume", ["id": id]) }
     }
     func compact() {
         perform { _ = try await self.api("/compact", ["projectID": self.projectID, "chatID": self.chatID]) }
@@ -693,7 +710,7 @@ struct BrowserView: NSViewRepresentable {
     }
     func attach() {
         let panel = NSOpenPanel(); panel.canChooseFiles = true; panel.canChooseDirectories = false; panel.allowsMultipleSelection = true
-        panel.message = L("До 12 МБ / 2 млн символов. Большие документы читаются по частям. PDF и изображения: локальное распознавание. В облачном режиме текст отправляется выбранному провайдеру.", "Up to 12 MB / 2 million characters. Large documents are read in chunks. PDF and images: local OCR. In cloud mode the text is sent to the selected provider.")
+        panel.message = L("До 12 МБ / 2 млн символов. Большие документы читаются по частям. Изображения: локальное зрение при включённой модели, иначе только OCR. PDF: текст/OCR; для визуального анализа прикрепи нужную страницу картинкой. В облачном чате текст и результаты анализа отправляются провайдеру.", "Up to 12 MB / 2 million characters. Large documents are read in chunks. Images: local vision when enabled, otherwise OCR only. PDF: text/OCR; attach a page as an image for visual analysis. Cloud chat sends text and analysis to the provider.")
         guard panel.runModal() == .OK else { return }
         panel.urls.forEach { attach($0) }
     }
@@ -708,13 +725,18 @@ struct BrowserView: NSViewRepresentable {
             guard size <= 12 * 1024 * 1024 else { throw AppError(message: L("Файл больше 12 МБ", "File exceeds 12 MB")) }
             var payload: [String: Any] = ["projectID": pid, "path": url.path]
             let ext = url.pathExtension.lowercased()
-            if ["pdf", "png", "jpg", "jpeg", "tiff", "heic", "webp"].contains(ext) {
+            let isImage = ["png","jpg","jpeg","tiff","tif","heic","heif","webp","gif","bmp"].contains(ext)
+            if isImage {
+                payload["imagePNG"] = try await Task.detached { try DocumentReader.visionPNG(url).base64EncodedString() }.value
+                // OCR is supplementary. A photo without readable text is still a valid image.
+                payload["extractedText"] = (try? await Task.detached { try DocumentReader.extract(url) }.value) ?? ""
+            } else if ext == "pdf" {
                 payload["extractedText"] = try await Task.detached { try DocumentReader.extract(url) }.value
             }
             let r = try await self.api("/attachment", payload)
             guard let text = r["text"] as? String, !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { throw AppError(message:L("В файле нет читаемого текста", "No readable text in this file")) }
             guard r["truncated"] as? Bool != true else { throw AppError(message:L("Файл прочитан не полностью. Вложение не добавлено.", "File was not fully read. Attachment was not added.")) }
-            let item = ComposerAttachment(id:UUID().uuidString,name:url.lastPathComponent,text:text)
+            let item = ComposerAttachment(id:UUID().uuidString,name:url.lastPathComponent,text:text,imagePath:r["imagePath"] as? String)
             if self.projectID == pid && self.chatID == cid { self.attachments.append(item) }
             else { self.draftStore.writeAttachments(self.draftStore.attachments(pid,cid) + [item],pid,cid) }
         }
@@ -977,6 +999,18 @@ struct MainView: View {
                             .disabled(model.running || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.snapshot == nil)
                         Button(action: { model.attach() }) { Image(systemName: "paperclip") }.disabled(model.chatBusy)
                     }.padding(.horizontal,12).padding(.top,8)
+                    ForEach((model.snapshot?.tasks ?? []).filter { $0.chatID == model.chatID && $0.status != "running" && $0.status != "queued" }) { task in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(L("Задача сохранена · шагов: \(task.rounds)", "Task saved · steps: \(task.rounds)")).font(.caption)
+                                if !task.error.isEmpty { Text(task.error).font(.caption).foregroundStyle(.secondary).lineLimit(3) }
+                            }
+                            Spacer()
+                            Button(L("Продолжить задачу", "Resume task")) { model.resumeTask(task.id) }
+                                .disabled(model.chatBusy || !task.resumable)
+                                .accessibilityIdentifier("task.resume").smokeControl("task.resume")
+                        }.padding(.horizontal,12)
+                    }
                     if let progress=model.snapshot?.jobs.last?.progress, model.running { Text(progress).font(.caption).padding(.horizontal,12) }
                     if model.importingFiles > 0 {
                         HStack { ProgressView().controlSize(.small); Text(L("Чтение файлов: \(model.importingFiles)", "Reading files: \(model.importingFiles)")).font(.caption) }.padding(.horizontal,12)
@@ -1133,6 +1167,10 @@ struct SettingsView: View {
     @State var limit = 8192
     @State var temperature = 0.4
     @State var toolsEnabled = false
+    @State var visionEnabled = false
+    @State var visionModel = ""
+    @State var visionProjector = ""
+    @State var visionContext = 8192
     @State var imageEnabled = false
     @State var imageBase = ""
     @State var imageModel = ""
@@ -1140,6 +1178,12 @@ struct SettingsView: View {
     @State var imageProvider = "local"
     @State var imageLocalModel = ""
     @State var imageCompute = "auto"
+    @State var imageArchitecture = "sd"
+    @State var imageClipL = ""
+    @State var imageT5XXL = ""
+    @State var imageVAE = ""
+    @State var imageGuidance = 3.5
+    @State var imageRefinePrompt = true
     @State var imageWidth = 512
     @State var imageHeight = 512
     @State var imageSteps = 20
@@ -1168,9 +1212,6 @@ struct SettingsView: View {
             HStack {
                 Text(L("Настройки", "Settings")).font(.title)
                 Spacer()
-                Button { model.settingsShown = false } label: { Label(L("Закрыть", "Close"), systemImage: "xmark") }
-                    .help(L("Закрыть без сохранения изменений формы", "Close without saving form changes"))
-                    .accessibilityIdentifier("settings.close").smokeControl("settings.close")
             }
             Picker(L("Оформление", "Appearance"), selection: $appearanceTheme) {
                 Text(L("Тёмное", "Dark")).tag("dark")
@@ -1213,6 +1254,26 @@ struct SettingsView: View {
                     Text(L("Больший контекст требует больше памяти. Фактический лимит проверяется при запуске движка.", "Larger context needs more memory. The effective limit is checked when the engine starts.")).font(.caption)
                     Slider(value: $temperature,in: 0...2) { Text(L("Температура ", "Temperature ") + String(format:"%.1f",temperature)) }
                     SecureField(L("Ключ модели", "Model key"),text: $modelKey)
+                    Section(L("Зрение · анализ изображений", "Vision · image understanding")) {
+                        Toggle(L("Включить модель зрения", "Enable vision model"),isOn:$visionEnabled).smokeControl("settings.visionEnabled",value:visionEnabled ? "on" : "off")
+                        HStack {
+                            TextField(L("Модель зрения · GGUF", "Vision model · GGUF"),text:$visionModel).smokeControl("settings.visionModel",value:visionModel)
+                            Button(L("Обзор…", "Browse…")) {
+                                let panel=NSOpenPanel(); panel.allowedFileTypes=["gguf"]; panel.allowsMultipleSelection=false
+                                if panel.runModal() == .OK, let url=panel.url { visionModel=url.path }
+                            }
+                        }
+                        HStack {
+                            TextField(L("Визуальный проектор · mmproj GGUF", "Visual projector · mmproj GGUF"),text:$visionProjector).smokeControl("settings.visionProjector",value:visionProjector)
+                            Button(L("Обзор…", "Browse…")) {
+                                let panel=NSOpenPanel(); panel.allowedFileTypes=["gguf"]; panel.allowsMultipleSelection=false
+                                if panel.runModal() == .OK, let url=panel.url { visionProjector=url.path }
+                            }
+                        }
+                        TextField(L("Контекст зрения (4096–32768)", "Vision context (4096–32768)"),value:$visionContext,format:.number)
+                        Text(L("Прикрепи фото, график, схему или скриншот и задай вопрос. До четырёх изображений за сообщение. Модель и mmproj должны быть из одного совместимого комплекта. Зрение и текстовая модель работают по очереди; FLUX не нужен. Для повторного визуального вопроса нужны инструменты модели или повторное вложение.", "Attach a photo, chart, diagram or screenshot and ask a question. Up to four images per message. Model and mmproj must be a matching compatible pair. Vision and text run sequentially; FLUX is not required. Visual follow-ups need model tools or reattaching the image.")).font(.caption).foregroundStyle(.secondary)
+                        Text(L("Мелкие детали могут быть неразборчивы. Числа, снятые с графика на глаз, приблизительные; точные расчёты — по исходным данным.", "Small details may be unreadable. Values read visually from a chart are approximate; use original data for exact calculations.")).font(.caption).foregroundStyle(.secondary)
+                    }
                     Section(L("Генерация изображений · отдельная модель", "Image generation · separate model")) {
                         Toggle(L("Включить генератор изображений", "Enable image generation"),isOn:$imageEnabled)
                         Picker(L("Где создавать", "Generate with"),selection:$imageProvider) {
@@ -1220,13 +1281,44 @@ struct SettingsView: View {
                             Text(L("Облачный Images API", "Cloud Images API")).tag("cloud")
                         }
                         if imageProvider == "local" {
+                            Picker(L("Тип модели", "Model type"),selection:$imageArchitecture) {
+                                Text("Stable Diffusion / SDXL").tag("sd")
+                                Text("FLUX.1 · dev / schnell").tag("flux")
+                            }.onChange(of:imageArchitecture) { value in if value == "flux" { imageCFG=1; imageGuidance=3.5 } }
                             Text(imageLocalModel.isEmpty ? L("Checkpoint изображений не выбран", "No image checkpoint selected") : URL(fileURLWithPath:imageLocalModel).lastPathComponent).lineLimit(2).help(imageLocalModel)
                             Button(L("Выбрать модель изображений…", "Choose image model…")) {
                                 let panel=NSOpenPanel(); panel.allowedFileTypes=["gguf","safetensors"]; panel.allowsMultipleSelection=false
                                 if panel.runModal() == .OK, let url=panel.url { imageLocalModel=url.path }
                             }
                             Button(L("Удалить модель изображений…", "Delete image model…")) { model.deleteModel(imageLocalModel) { imageLocalModel="" } }.disabled(imageLocalModel.isEmpty || model.running)
-                            Text(L("Полный checkpoint Stable Diffusion 1.x / 2.x / SDXL (.safetensors или GGUF для stable-diffusion.cpp). Не текстовый GGUF и не LoRA. FLUX / SD3 с отдельными компонентами пока не подключены. Веса выбираются с диска, в установщик не входят.", "Full Stable Diffusion 1.x / 2.x / SDXL checkpoint (.safetensors or GGUF for stable-diffusion.cpp). Not a text GGUF or LoRA. FLUX / SD3 with separate components are not connected. Weights are selected from disk and are not bundled.")).font(.caption).foregroundStyle(.secondary)
+                            Text(L("SD: полный checkpoint. FLUX.1: diffusion GGUF/safetensors плюс CLIP-L, T5-XXL и FLUX VAE (ae). Компоненты выбираются с диска; в установщик не входят. Проверка заголовков не гарантирует запуск или достаточную память.", "SD: full checkpoint. FLUX.1: diffusion GGUF/safetensors plus CLIP-L, T5-XXL and FLUX VAE (ae). Select component files from disk; weights are not bundled. Header validation does not guarantee inference or memory capacity.")).font(.caption).foregroundStyle(.secondary)
+                            if imageArchitecture == "flux" {
+                                HStack {
+                                    TextField("CLIP-L",text:$imageClipL)
+                                    Button(L("Обзор…", "Browse…")) {
+                                        let panel=NSOpenPanel(); panel.allowedFileTypes=["gguf","safetensors"]; panel.allowsMultipleSelection=false
+                                        if panel.runModal() == .OK, let url=panel.url { imageClipL=url.path }
+                                    }
+                                }
+                                HStack {
+                                    TextField("T5-XXL",text:$imageT5XXL)
+                                    Button(L("Обзор…", "Browse…")) {
+                                        let panel=NSOpenPanel(); panel.allowedFileTypes=["gguf","safetensors"]; panel.allowsMultipleSelection=false
+                                        if panel.runModal() == .OK, let url=panel.url { imageT5XXL=url.path }
+                                    }
+                                }
+                                HStack {
+                                    TextField("FLUX VAE (ae)",text:$imageVAE)
+                                    Button(L("Обзор…", "Browse…")) {
+                                        let panel=NSOpenPanel(); panel.allowedFileTypes=["gguf","safetensors"]; panel.allowsMultipleSelection=false
+                                        if panel.runModal() == .OK, let url=panel.url { imageVAE=url.path }
+                                    }
+                                }
+                                Text("Guidance: \(imageGuidance,specifier:"%.1f")")
+                                Slider(value:$imageGuidance,in:0...20,step:0.5)
+                                Text(L("Для FLUX.1 CFG обычно 1; guidance — отдельный параметр. Для schnell выбери 1–4 шага, для dev начни с 20.", "For FLUX.1 CFG is usually 1; guidance is separate. Use 1–4 steps for schnell; start with 20 for dev.")).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Toggle(L("Текстовая модель готовит задание перед рисунком", "Text model prepares the image prompt"),isOn:$imageRefinePrompt)
                             HStack {
                                 Picker(L("Ширина", "Width"),selection:$imageWidth) { ForEach([256,512,768,1024],id: \.self) { Text(String($0)).tag($0) } }
                                 Picker(L("Высота", "Height"),selection:$imageHeight) { ForEach([256,512,768,1024],id: \.self) { Text(String($0)).tag($0) } }
@@ -1234,7 +1326,7 @@ struct SettingsView: View {
                             Stepper(L("Шаги: \(imageSteps)", "Steps: \(imageSteps)"),value:$imageSteps,in:1...50)
                             Slider(value:$imageCFG,in:1...15,step:0.5) { Text("CFG: \(imageCFG,specifier:"%.1f")") }
                             Picker(L("Вычисления", "Compute"),selection:$imageCompute) { Text(L("Авто · Metal при наличии", "Auto · Metal if available")).tag("auto"); Text(L("CPU · медленнее", "CPU · slower")).tag("cpu") }
-                            Text(L("Нужна macOS 26+. Напиши запрос и нажми «Нарисовать» в чате — текстовая модель не нужна. Английские запросы лучше подходят большинству SD checkpoint. Для снижения расхода памяти текстовая модель выгружается и загрузится при следующем ответе. «Стоп» отменяет создание.", "Requires macOS 26+. Enter a prompt and click Draw; no text model is needed. English prompts suit most SD checkpoints better. The text model is unloaded to reduce memory usage and reloads for the next reply. Stop cancels generation.")).font(.caption).foregroundStyle(.secondary)
+                            Text(L("Нужна macOS 26+. «Нарисовать»: выбранная встроенная текстовая модель сначала готовит задание, затем выгружается; генератор создаёт картинку и завершается. История сохраняется, текстовая модель вернётся при следующем сообщении. Без выбранной текстовой модели или с выключенной подготовкой используется твой точный запрос. Чужие приложения не выгружаются. «Стоп» отменяет создание.", "Requires macOS 26+. Draw: the selected bundled text model prepares a prompt, then unloads; the image generator runs and exits. History is preserved and the text model returns on your next message. With no text model selected or prompt preparation off, your exact prompt is used. Other applications are not unloaded. Stop cancels generation.")).font(.caption).foregroundStyle(.secondary)
                         } else {
                             TextField(L("Адрес OpenAI-совместимого Images API, с /v1", "OpenAI-compatible Images API address, with /v1"),text:$imageBase)
                             TextField(L("ID модели изображений", "Image model ID"),text:$imageModel)
@@ -1335,16 +1427,18 @@ struct SettingsView: View {
             if model.running { Text(L("Модель работает. Настройки можно закрыть без сохранения — ответ продолжит генерироваться.", "The model is running. Close settings without saving; generation will continue.")).font(.caption).foregroundStyle(.secondary) }
             if !model.error.isEmpty { Text(model.error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
             HStack {
-                Button(L("Закрыть без сохранения", "Close without saving")) { model.settingsShown = false }
-                    .keyboardShortcut(.cancelAction)
-                    .accessibilityIdentifier("settings.cancel").smokeControl("settings.cancel")
                 Spacer()
+                Button(L("Закрыть", "Close")) { model.settingsShown = false }
+                    .keyboardShortcut(.cancelAction)
+                    .help(L("Закрыть без сохранения изменений формы", "Close without saving form changes"))
+                    .accessibilityIdentifier("settings.close").smokeControl("settings.close")
                 Button(L("Сохранить", "Save"),action: { save(fetch: false) }).disabled(model.running)
+                    .accessibilityIdentifier("settings.save").smokeControl("settings.save")
                 Button(L("Сохранить и закрыть", "Save and close")) { save(fetch:false, close:true) }.disabled(model.running)
             }
         }.padding(24).frame(width: 1000,height: 720).modifier(AppTheme()).tint(.gray).accentColor(.gray).buttonStyle(MonochromeButton()).interactiveDismissDisabled()
         .onAppear {
-            if let s = model.snapshot?.settings { imageProvider=s.imageProvider ?? "cloud"; imageLocalModel=s.imageLocalModel ?? ""; imageCompute=s.imageCompute ?? "auto"; imageWidth=s.imageWidth ?? 512; imageHeight=s.imageHeight ?? 512; imageSteps=s.imageSteps ?? 20; imageCFG=s.imageCFG ?? 7; imageEnabled=s.imageEnabled ?? false; imageBase=s.imageBaseURL ?? ""; imageModel=s.imageModel ?? ""; thermalEnabled=s.thermalEnabled ?? false; thermalLimit=s.thermalLimit ?? 80; mode=s.mode; provider=s.provider; base=s.baseURL; selectedModel=s.model; limit=s.contextLimit;serverLimit=s.serverContextLimit ?? 0; temperature=s.temperature; toolsEnabled=s.toolsEnabled;searchProvider=s.searchProvider ?? "brave" }
+            if let s = model.snapshot?.settings { visionEnabled=s.visionEnabled ?? false; visionModel=s.visionModel ?? ""; visionProjector=s.visionProjector ?? ""; visionContext=s.visionContext ?? 8192; imageArchitecture=s.imageArchitecture ?? "sd"; imageClipL=s.imageClipL ?? ""; imageT5XXL=s.imageT5XXL ?? ""; imageVAE=s.imageVAE ?? ""; imageGuidance=s.imageGuidance ?? 3.5; imageRefinePrompt=s.imageRefinePrompt ?? true; imageProvider=s.imageProvider ?? "cloud"; imageLocalModel=s.imageLocalModel ?? ""; imageCompute=s.imageCompute ?? "auto"; imageWidth=s.imageWidth ?? 512; imageHeight=s.imageHeight ?? 512; imageSteps=s.imageSteps ?? 20; imageCFG=s.imageCFG ?? 7; imageEnabled=s.imageEnabled ?? false; imageBase=s.imageBaseURL ?? ""; imageModel=s.imageModel ?? ""; thermalEnabled=s.thermalEnabled ?? false; thermalLimit=s.thermalLimit ?? 80; mode=s.mode; provider=s.provider; base=s.baseURL; selectedModel=s.model; limit=s.contextLimit;serverLimit=s.serverContextLimit ?? 0; temperature=s.temperature; toolsEnabled=s.toolsEnabled;searchProvider=s.searchProvider ?? "brave" }
             imageKey=Keys.get("image"); modelKey=Keys.get("model"); braveKey=Keys.get("brave");tavilyKey=Keys.get("tavily");serperKey=Keys.get("serper")
             profileID=model.chat?.profileID ?? model.snapshot?.profiles.first?.id ?? ""; loadProfile(profileID)
         }
@@ -1361,7 +1455,7 @@ struct SettingsView: View {
         guard !model.running else { return }
         model.error = ""
         model.perform {
-            _ = try await model.api("/settings", ["imageProvider":imageProvider,"imageLocalModel":imageLocalModel,"imageCompute":imageCompute,"imageWidth":imageWidth,"imageHeight":imageHeight,"imageSteps":imageSteps,"imageCFG":imageCFG,"imageEnabled":imageEnabled,"imageBaseURL":imageBase,"imageModel":imageModel,"thermalEnabled":thermalEnabled,"thermalLimit":thermalLimit,"mode":mode,"provider":provider,"baseURL":base,"model":selectedModel,"contextLimit":limit,"serverContextLimit":serverLimit,"temperature":temperature,"toolsEnabled":toolsEnabled,"searchProvider":searchProvider])
+            _ = try await model.api("/settings", ["visionEnabled":visionEnabled,"visionModel":visionModel,"visionProjector":visionProjector,"visionContext":visionContext,"imageArchitecture":imageArchitecture,"imageClipL":imageClipL,"imageT5XXL":imageT5XXL,"imageVAE":imageVAE,"imageGuidance":imageGuidance,"imageRefinePrompt":imageRefinePrompt,"imageProvider":imageProvider,"imageLocalModel":imageLocalModel,"imageCompute":imageCompute,"imageWidth":imageWidth,"imageHeight":imageHeight,"imageSteps":imageSteps,"imageCFG":imageCFG,"imageEnabled":imageEnabled,"imageBaseURL":imageBase,"imageModel":imageModel,"thermalEnabled":thermalEnabled,"thermalLimit":thermalLimit,"mode":mode,"provider":provider,"baseURL":base,"model":selectedModel,"contextLimit":limit,"serverContextLimit":serverLimit,"temperature":temperature,"toolsEnabled":toolsEnabled,"searchProvider":searchProvider])
             try Keys.set("image",imageKey); try Keys.set("model",modelKey); try Keys.set("brave",braveKey);try Keys.set("tavily",tavilyKey);try Keys.set("serper",serperKey)
             _ = try await model.api("/keys", ["image":imageKey,"model":modelKey,"brave":braveKey,"tavily":tavilyKey,"serper":serperKey])
             if !profileName.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
@@ -1686,6 +1780,24 @@ struct ModelPickerPopup: View {
 
 
 enum DocumentReader {
+    static func visionPNG(_ url: URL) throws -> Data {
+        guard let source=CGImageSourceCreateWithURL(url as CFURL,nil),
+              let props=CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [CFString:Any],
+              let width=props[kCGImagePropertyPixelWidth] as? NSNumber,
+              let height=props[kCGImagePropertyPixelHeight] as? NSNumber,
+              width.int64Value > 0, height.int64Value > 0,
+              width.int64Value * height.int64Value <= 40_000_000 else {
+            throw AppError(message:L("Изображение не читается или больше 40 мегапикселей", "Unreadable image or exceeds 40 megapixels"))
+        }
+        // Applies EXIF orientation; no downscaling of chart labels.
+        let options: [CFString:Any] = [kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceCreateThumbnailWithTransform:true,kCGImageSourceThumbnailMaxPixelSize:max(width.intValue,height.intValue)]
+        guard let image=CGImageSourceCreateThumbnailAtIndex(source,0,options as CFDictionary),
+              let data=NSBitmapImageRep(cgImage:image).representation(using:.png,properties:[:]), data.count <= 12 * 1024 * 1024 else {
+            throw AppError(message:L("PNG для зрения больше 12 МБ или не читается. Прикрепи меньший фрагмент.", "Vision PNG exceeds 12 MB or cannot be read. Attach a smaller crop."))
+        }
+        return data
+    }
+
     static func recognize(_ data: Data) throws -> String {
         let request=VNRecognizeTextRequest();request.recognitionLevel = .accurate
         request.recognitionLanguages=["ru-RU","en-US"];request.usesLanguageCorrection=true

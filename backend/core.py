@@ -48,9 +48,13 @@ def user_message(text, attachments=None):
                 raise ValueError('Некорректное вложение')
             if not item['name'].strip() or '\n' in item['name'] or '\r' in item['name']:
                 raise ValueError('Некорректное имя вложения')
-            clean.append({'id':uid(),'name':item['name'],'text':item['text']})
+            attachment={'id':uid(),'name':item['name'],'text':item['text']}
+            if item.get('imagePath'):
+                if not isinstance(item['imagePath'],str): raise ValueError('Некорректный путь изображения')
+                attachment['imagePath']=item['imagePath']
+            clean.append(attachment)
         attachments=clean
-        content=text+''.join('\n\n[Файл: '+a['name']+']\n'+a['text']+'\n[Конец файла]' for a in attachments)
+        content=text+''.join('\n\n[Файл: '+a['name']+']\n'+a['text']+('\n[Изображение для analyze_image: '+json.dumps(a['imagePath'],ensure_ascii=False)+']' if a.get('imagePath') else '')+'\n[Конец файла]' for a in attachments)
     if len(content)>MAX_TEXT: raise ValueError('Сообщение больше 2 000 000 символов; раздели его. Текст не обрезан.')
     message={'role':'user','content':content}
     if attachments: message.update(displayText=display,attachments=attachments)
@@ -189,6 +193,7 @@ def tool(name, description, properties, required=()):
       'parameters':{'type':'object','properties':properties,'required':list(required),'additionalProperties':False}}}
 S={'type':'string'}
 TOOLS=[
+ tool('analyze_image','Inspect an actual local image: photos, charts, diagrams, screenshots and visible text. Use the imagePath from an attachment, or a project image path, and the user question. Requires configured local vision model; not image generation or OCR-only. Re-open the image for visual follow-up questions.',{'path':S,'question':S},['path','question']),
  tool('generate_image','Generate an image using the separately configured image model and attach it to this chat. Uses the separately selected local engine (also offline) or cloud Images API. Local SD images do not use the text GGUF engine. User approval required.',{'prompt':S},['prompt']),
  tool('attach_file','Attach an existing project file to this chat as an openable/saveable file card. Use when user asks to send/show a file here; no external upload.',{'path':S},['path']),
  tool('create_office','Create a new DOCX, XLSX or PPTX file, without a template. content is a JSON string: DOCX {title,paragraphs:[text],tables:[[[cell]]]}, XLSX {sheets:[{name,rows:[[cell]]}]}, PPTX {slides:[{title,body:[text]}]}. User approval required. Never invent source facts.',{'output':S,'content':S},['output','content']),
@@ -214,7 +219,10 @@ from features import Features
 from local_models import LocalModels
 from harness import Journal, Guard, HarnessLimit, validate_call, fit_context, runtime_profile
 
-class Store(Features):
+from persistent_tasks import PersistentTasks, TaskPause
+import persistent_tasks
+
+class Store(Features, PersistentTasks):
     def __init__(self, root):
         self.root=pathlib.Path(root).resolve(); self.root.mkdir(parents=True,exist_ok=True)
         os.chmod(self.root,0o700)
@@ -225,6 +233,7 @@ class Store(Features):
         self.engine=EngineManager(self); self.queue=[]; self.queued_inputs={}; self.worker=None
         self.path=self.root/'state.json'
         self.journal=Journal(self.root)
+        persistent_tasks.initialize(self.journal)
         if self.path.exists(): self.data=json.loads(self.path.read_text())
         else:
             self.data={'version':1,'settings':{'mode':'offline','provider':'local','baseURL':'http://127.0.0.1:11434','model':'','contextLimit':4096,'temperature':0.4,'toolsEnabled':True},
@@ -301,19 +310,24 @@ class Store(Features):
                                 if path: m['artifacts']=[self.artifact(p['id'],path)]
                             except (ValueError,OSError,TypeError): pass
             result['recoveries']=self.journal.recoveries()
-            result['jobs']=[{k:v for k,v in j.items() if k not in ('stop',)} for j in self.jobs.values()]
+            result['tasks']=persistent_tasks.summaries(self.journal)
+            result['jobs']=[{k:v for k,v in j.items() if k not in ('stop','_task')} for j in self.jobs.values()]
             result['pending']=copy.deepcopy(list(self.pending.values()))
             result['localModel'],result['downloads']=self.local.snapshot()
             result['hasBraveKey']=bool(self.secrets.get('brave')); result['hasModelKey']=bool(self.secrets.get('model'))
             return result
     def update_settings(self,settings):
-        allowed={'runtimeProfiles','imageProvider','imageLocalModel','imageWidth','imageHeight','imageSteps','imageCFG','imageCompute','imageEnabled','imageBaseURL','imageModel','mode','provider','baseURL','model','contextLimit','serverContextLimit','temperature','toolsEnabled','searchProvider','thermalEnabled','thermalLimit'}
+        allowed={'visionEnabled','visionModel','visionProjector','visionContext', 'imageArchitecture','imageClipL','imageT5XXL','imageVAE','imageGuidance','imageRefinePrompt','runtimeProfiles','imageProvider','imageLocalModel','imageWidth','imageHeight','imageSteps','imageCFG','imageCompute','imageEnabled','imageBaseURL','imageModel','mode','provider','baseURL','model','contextLimit','serverContextLimit','temperature','toolsEnabled','searchProvider','thermalEnabled','thermalLimit'}
         if any(j['status'] in ('running','queued') for j in self.jobs.values()): raise ValueError('Сначала останови генерацию и очередь')
         with self.lock:
             new={**self.data['settings'],**{k:v for k,v in settings.items() if k in allowed}}
             if new['provider']!='local': validate_endpoint(new['baseURL'],new['mode'],new['provider'])
             elif new['mode']=='cloud': raise ValueError('Для встроенной модели выбери локальный режим')
             # Image configuration may be saved as a draft. Validate at generation time.
+            new['visionEnabled']=bool(new.get('visionEnabled',False))
+            for field in ('visionModel','visionProjector'): new[field]=str(new.get(field,''))
+            new['visionContext']=int(new.get('visionContext',8192))
+            if not 4096<=new['visionContext']<=32768: raise ValueError('Контекст зрения: 4096–32768')
             new['imageEnabled']=bool(new.get('imageEnabled',False))
             if new.get('imageProvider','cloud') not in ('local','cloud'): raise ValueError('Неизвестный генератор изображений')
             if new.get('imageCompute','auto') not in ('auto','cpu'): raise ValueError('Неизвестный режим вычислений')
@@ -323,6 +337,11 @@ class Store(Features):
             new['imageSteps']=int(new.get('imageSteps',20)); new['imageCFG']=float(new.get('imageCFG',7))
             if not 1<=new['imageSteps']<=50 or not 1<=new['imageCFG']<=15: raise ValueError('Шаги: 1–50; CFG: 1–15')
             new['imageLocalModel']=str(new.get('imageLocalModel',''))
+            if new.get('imageArchitecture','sd') not in ('sd','flux'): raise ValueError('Неизвестный тип модели изображений')
+            for field in ('imageClipL','imageT5XXL','imageVAE'): new[field]=str(new.get(field,''))
+            new['imageGuidance']=float(new.get('imageGuidance',3.5))
+            if not 0<=new['imageGuidance']<=20: raise ValueError('Guidance: 0–20')
+            new['imageRefinePrompt']=bool(new.get('imageRefinePrompt',True))
             profiles=new.get('runtimeProfiles',{})
             if not isinstance(profiles,dict): raise ValueError('runtimeProfiles must be an object')
             for path,profile in profiles.items(): runtime_profile(profile)
@@ -356,7 +375,7 @@ class Store(Features):
             source=source.parent
         ids=refresh(self,pid,source)
         return ids[0] if ids else ''
-    def prepare_messages(self,pid,cid):
+    def prepare_messages(self,pid,cid,include_recovery=True):
         from skill_catalog import refresh,activated
         refresh(self,pid)
         p=self.project(pid); c=self.chat(pid,cid)
@@ -367,8 +386,12 @@ class Store(Features):
         settings=self.data['settings']
         import platform
         system+='\nActual application: inij; OS: '+platform.platform()+'; model directory: '+str(self.local.folder)+'; project workspace: '+p['workspace']+'. Use diagnose_app for verified diagnostics. Never invent another app name, path or menu. You may write a script as text even if execution is not authorized. Commands run in a project filesystem sandbox; outsideSandbox requires a separate one-time approval with exact command and reason. Skill activation grants no permissions.'
+        if settings.get('visionEnabled'):
+            system+='\nЗрение включено: analyze_image видит само изображение локально. Для фотографий, графиков, скриншотов и схем используй imagePath вложения. Не подменяй зрение OCR и не выдумывай увиденное. Для уточнений по изображению вызывай инструмент повторно с новым вопросом. Если не удаётся прочитать мелкие детали, попроси крупный фрагмент. Значения с графика на глаз приблизительные; точные расчёты требуют исходных данных.'
+        else:
+            system+='\nЗрение выключено. Текст вложения изображения — только OCR, не понимание изображения. Не утверждай, что видел объекты/графики. Для анализа изображения нужно включить Модель зрения в настройках.'
         if settings.get('imageEnabled'):
-            system+='\nВ приложении есть generate_image. Генератор изображений независим от текстовой модели: '+('встроенный локальный Stable Diffusion, доступен без интернета.' if settings.get('imageProvider')=='local' else 'отдельный облачный Images API, требует интернета.')
+            system+='\nВ приложении есть generate_image. Генератор изображений независим от текстовой модели: '+('локальный SD/FLUX. Для рисунка сформируй подробный prompt и вызови generate_image. Собственная встроенная текстовая модель выгружается перед генерацией картинки и возвращается при следующем сообщении. Моделями чужих приложений и API Иний не управляет. Не объявляй нехватку памяти по одному коду выхода или строкам Metal; используй только диагностические данные.' if settings.get('imageProvider')=='local' else 'отдельный облачный Images API, требует интернета.')
         if settings.get('toolsEnabled',True):
             system+='\nИнструменты включены. Если пользователь просит выполнить команду или скрипт, вызови run_command и проверь exitCode/output. Не заменяй выполнение инструкцией для пользователя и не заявляй, что умеешь только писать файлы. Не сообщай об успехе без результата инструмента.'
             if settings['mode']=='offline':
@@ -381,7 +404,7 @@ class Store(Features):
         for original,wire in zip(c['messages'],history):
             if original.get('contextContent'): wire['content']=original['contextContent']
         recovery=self.journal.recoveries(cid)
-        if recovery:
+        if recovery and include_recovery:
             system+='\nInterrupted execution journal (do not repeat uncertain actions; inspect their effects first): '+json.dumps(recovery,ensure_ascii=False)[:12000]
         return [{'role':'system','content':system}]+history
     def start(self,pid,cid,text,compact=False,attachments=None):
@@ -396,6 +419,9 @@ class Store(Features):
             c=self.chat(pid,cid)
             if not compact:
                 message=user_message(text,attachments); message['timestamp']=time.time()
+                from vision import image_path
+                for attachment in message.get('attachments',[]):
+                    if attachment.get('imagePath'): image_path(self,pid,attachment['imagePath'])
                 text=message['content']
                 if not text.strip(): raise ValueError('Пустое сообщение')
                 c['messages'].append(message)
@@ -408,6 +434,7 @@ class Store(Features):
             jid=uid(); j={'id':jid,'projectID':pid,'chatID':cid,'status':'queued' if any(v['status'] in ('running','queued') for v in self.jobs.values()) else 'running','error':'','stop':threading.Event(),'compact':compact,'documentMode':document_mode}
             self.jobs={k:v for k,v in self.jobs.items() if v['status'] in ('running','queued') or k in self.queue} | {jid:j}; self.save()
             self.journal.job(j,j['status'])
+            if not compact and not document_mode:self.create_task(j,messages)
             self.queue.append(jid); self.queued_inputs[jid]=(copy.deepcopy(s),messages)
             if self.worker is None or not self.worker.is_alive():
                 self.worker=threading.Thread(target=self.drain_queue,daemon=True); self.worker.start()
@@ -422,6 +449,8 @@ class Store(Features):
                 job=self.jobs[jid]
                 if job['stop'].is_set():
                     job['status']='stopped'; job['error']='Отменено в очереди'
+                    try:persistent_tasks.save(self.journal,persistent_tasks.load(self.journal,jid),'stopped')
+                    except ValueError:pass
                     continue
                 job['status']='running'
             self.run(jid,settings,messages)
@@ -434,10 +463,12 @@ class Store(Features):
             self.idle()
             if not text.strip() or len(text)>16000: raise ValueError('Нужен запрос длиной до 16000 символов')
             settings=copy.deepcopy(self.data['settings'])
+            from context_budget import budget
+            settings['contextLimit']=budget(settings)['effective']
             if not settings.get('imageEnabled'): raise ValueError('Включи генератор изображений в настройках')
             if settings.get('imageProvider')!='local': raise ValueError('Кнопка «Нарисовать» использует только локальный генератор. Выбери «На этом Mac» в настройках.')
-            from local_images import model_file
-            model_file(settings.get('imageLocalModel',''))
+            from local_images import model_arguments
+            model_arguments(settings)
             chat=self.chat(pid,cid); chat['messages'].append({'role':'user','content':text,'timestamp':time.time()})
             if chat['title'] in ('Новый чат','New chat'): chat['title']=text[:50]
             jid=uid(); job={'id':jid,'projectID':pid,'chatID':cid,'status':'running','error':'','stop':threading.Event(),'directImage':True}
@@ -445,21 +476,36 @@ class Store(Features):
             threading.Thread(target=self.run_image,args=(job,text,settings),daemon=True).start()
             return jid
     def run_image(self,job,text,settings):
-        # A regular tool-call pair keeps later chat requests valid for all providers.
-        callid=uid(); status='done'
-        call={'id':callid,'type':'function','function':{'name':'generate_image','arguments':json.dumps({'prompt':text},ensure_ascii=False)}}
-        with self.lock:
-            self.chat(job['projectID'],job['chatID'])['messages'].append({'role':'assistant','timestamp':time.time(),'content':'','tool_calls':[call]}); self.save()
+        # Draw refines through the selected bundled text model, or accepts an exact prompt.
+        # No tool authority is granted to the prompt-writing request.
+        callid=None; status='done'; result={}
         try:
+            if settings.get('imageRefinePrompt',True) and settings.get('model','').strip():
+                if settings.get('provider')!='local':
+                    raise ValueError('Для последовательной генерации выбери встроенную текстовую модель или отключи подготовку задания')
+                job['detail']='Текстовая модель готовит задание для изображения…'
+                messages=self.prepare_messages(job['projectID'],job['chatID'])
+                messages[-1]['content']='Prepare an image prompt for the REQUEST below, using the conversation for context. Return only a detailed English image prompt, no preface, commentary or tools. Preserve requested subjects, composition, style and literal text. Do not invent a generation result. /no_think\nREQUEST:\n'+text
+                prompt_settings={**settings,'toolsEnabled':False,'_maxOutputTokens':768}
+                messages,_=fit_context(messages,settings['contextLimit']-1024,lambda x:context_size(x,settings))
+                text,calls=self.stream_model(prompt_settings,messages,job['stop'],lambda _:None,False)
+                text=text.strip()
+                if calls or not text or len(text)>16000: raise ValueError('Текстовая модель не вернула корректное задание для изображения')
+            if job['stop'].is_set(): raise InterruptedError('Остановлено')
+            callid=uid()
+            call={'id':callid,'type':'function','function':{'name':'generate_image','arguments':json.dumps({'prompt':text},ensure_ascii=False)}}
+            with self.lock:
+                self.chat(job['projectID'],job['chatID'])['messages'].append({'role':'assistant','timestamp':time.time(),'content':'','tool_calls':[call]}); self.save()
             result=self.execute(job,'generate_image',{'prompt':text},settings)
         except Exception as error:
             status='stopped' if job['stop'].is_set() or isinstance(error,InterruptedError) else 'failed'
-            job['error']='Остановлено' if status=='stopped' else str(error)[:600]
+            job['error']='Остановлено' if status=='stopped' else str(error)[:1500]
             result={'error':job['error']}
         finally:
+            job.pop('detail',None)
             with self.lock:
                 chat=self.chat(job['projectID'],job['chatID'])
-                chat['messages'].append({'role':'tool','name':'generate_image','tool_call_id':callid,'content':json.dumps(result,ensure_ascii=False)})
+                if callid: chat['messages'].append({'role':'tool','name':'generate_image','tool_call_id':callid,'content':json.dumps(result,ensure_ascii=False)})
                 if status!='done': chat['messages'].append({'role':'assistant','timestamp':time.time(),'content':job['error']})
                 job['status']=status; self.save()
     def stop(self,jid=None):
@@ -467,7 +513,10 @@ class Store(Features):
             for j in self.jobs.values():
                 if j['status'] in ('running','queued') and (jid is None or j['id']==jid):
                     j['stop'].set()
-                    if j['status']=='queued': j['status']='stopped'; j['error']='Отменено в очереди'
+                    if j['status']=='queued':
+                        j['status']='stopped'; j['error']='Отменено в очереди'
+                        try:persistent_tasks.save(self.journal,persistent_tasks.load(self.journal,j['id']),'stopped')
+                        except ValueError:pass
     def approval_key(self,payload):
         name=payload['tool']
         if name in ('mcp_list','mcp_call'):
@@ -532,6 +581,9 @@ class Store(Features):
         if name=='diagnose_app':
             from diagnostics import report
             return report(self,pid,probe=True)
+        if name=='analyze_image':
+            from vision import analyze
+            return analyze(self,j,args,s)
         if name=='generate_image':
             from image_generation import generate
             return generate(self,j,args,s)
@@ -655,7 +707,9 @@ class Store(Features):
         key=self.secrets.get('model',''); local_provider=provider=='local'
         if local_provider:
             self.local.profiles=s.get('runtimeProfiles',{})
-            base,key=self.local.endpoint(s['model'],s['contextLimit'],stop)
+            if s.get('_visionProjector'):
+                base,key=self.local.endpoint(s['model'],s['contextLimit'],stop,projector=s['_visionProjector'])
+            else: base,key=self.local.endpoint(s['model'],s['contextLimit'],stop)
             s={**s,'provider':'openai','baseURL':base,'model':'local-model'}
         else: base=validate_endpoint(s['baseURL'],s['mode'],s['provider'])
         path,body=adapter.request(s,messages,available_tools(s) if tools_enabled else None)
@@ -749,11 +803,16 @@ class Store(Features):
 
     def run(self,jid,s,messages):
         j=self.jobs[jid]; pid=j['projectID']; cid=j['chatID']; stop=j['stop']
-        self.journal.job(j,'running'); guard=Guard(); terminal_status='failed'
+        self.journal.job(j,'running'); terminal_status='failed'
         timed_out=threading.Event()
         def expire(): timed_out.set(); stop.set()
-        timer=threading.Timer(7200 if j.get('documentMode') else 600,expire); timer.daemon=True; timer.start()
+        job_timeout=7200 if j.get('documentMode') else (2400 if (s.get('imageEnabled') and s.get('imageProvider')=='local') or s.get('visionEnabled') else persistent_tasks.MAX_SECONDS)
+        if j.get('resumeTask'):
+            job_timeout=max(1,persistent_tasks.MAX_SECONDS-persistent_tasks.load(self.journal,jid)['elapsed'])
+        timer=threading.Timer(job_timeout,expire); timer.daemon=True; timer.start()
         try:
+            from vision import analyze_attachments
+            if not j.get('resumeTask'):analyze_attachments(self,j,s,messages)
             if j.get('documentMode'):
                 self.run_document(j,s,messages[-1]['content'])
             elif j['compact']:
@@ -765,75 +824,23 @@ class Store(Features):
                     c['messages']=[{'role':'user','content':'Сводка предыдущего чата (создана моделью; проверь перед продолжением):\n'+summary}]
                     j['newChatID']=newcid; self.save()
             else:
-                for round_no in range(16):
-                    if stop.is_set(): raise InterruptedError('Остановлено')
-                    with self.lock:
-                        m={'role':'assistant','timestamp':time.time(),'content':'','streaming':True}; self.chat(pid,cid)['messages'].append(m); self.save()
-                    last_save=[time.monotonic()]
-                    def append(part):
-                        with self.lock:
-                            m['content']+=part
-                            if time.monotonic()-last_save[0]>1: self.save(); last_save[0]=time.monotonic()
-                    def append_reasoning(part):
-                        with self.lock: m['reasoning']=(m.get('reasoning','')+str(part))[:100000]
-                    append.reasoning=append_reasoning
-                    messages,removed=fit_context(messages,s['contextLimit']-512,lambda x:context_size(x,s))
-                    if removed: j['detail']='Ранняя история сокращена; оригинал сохранён в чате'
-                    # Ollama uses object arguments rather than OpenAI's JSON strings.
-                    wire=copy.deepcopy(messages)
-                    if s['provider']=='ollama':
-                        for message in wire:
-                            for call in message.get('tool_calls',[]):
-                                if isinstance(call['function'].get('arguments'),str): call['function']['arguments']=json.loads(call['function']['arguments'])
-                    text,calls=self.stream_model(s,wire,stop,append)
-                    if len(calls)>32: raise HarnessLimit('Модель запросила слишком много инструментов за один шаг.')
-                    for call in calls:
-                        if not isinstance(call.get('id'),str) or not call['id'] or len(call['id'])>256 or not isinstance(call.get('function'),dict): raise HarnessLimit('Некорректный формат вызова инструмента.')
-                        if len(json.dumps(call))>MAX_TEXT: raise HarnessLimit('Аргументы инструмента превысили допустимый размер.')
-                    with self.lock:
-                        m.pop('streaming',None)
-                        if calls: m['tool_calls']=calls
-                        self.save()
-                    messages.append(copy.deepcopy(m))
-                    if not calls: break
-                    for call in calls:
-                        if stop.is_set(): raise InterruptedError('Остановлено')
-                        try:
-                            raw=call['function']['arguments']
-                            args=json.loads(raw) if isinstance(raw,str) else raw
-                            name=call['function']['name']
-                            validate_call(name,args,available_tools(s) if s.get('toolsEnabled',True) else [])
-                            guard.check(name,args)
-                            uncertain=self.journal.uncertain(cid,name,args)
-                            if uncertain:
-                                consent=self.await_action(j,'approval',{'tool':name,'arguments':args,'oneTimeOnly':True,'reason':'Предыдущий вызов мог выполниться, но результат неизвестен. Проверь эффект перед повтором.','uncertainCalls':uncertain})
-                                if not consent.get('approved'): raise HarnessLimit('Повтор действия с неизвестным результатом не разрешён.')
-                            self.journal.begin(jid,call['id'],name,args)
-                            try: result=self.execute(j,name,args,s)
-                            except InterruptedError: raise
-                            except Exception as e: result={'error':str(e)[:600]}
-                            self.journal.finish(jid,call['id'],result)
-                        except (InterruptedError,HarnessLimit): raise
-                        except Exception as e: result={'error':str(e)[:600]}
-                        encoded=json.dumps(result,ensure_ascii=False)
-                        if len(encoded)>4000:
-                            result_dir=safe_path(self.project(pid)['workspace'],'.inij-tool-results')
-                            result_dir.mkdir(exist_ok=True)
-                            result_path=result_dir/(uid()+'.json'); result_path.write_text(encoded,encoding='utf-8')
-                            result={'truncated':True,'preview':encoded[:3000],'fullResult':str(result_path.relative_to(pathlib.Path(self.project(pid)['workspace']))),'notice':'Полный результат сохранён; прочитай нужный фрагмент через read_file.'}
-                        entry={'role':'tool','tool_call_id':call['id'],'name':call['function']['name'],'content':json.dumps(result,ensure_ascii=False)}
-                        messages.append(entry)
-                        with self.lock: self.chat(pid,cid)['messages'].append(entry); self.save()
-                    messages,removed=fit_context(messages,s['contextLimit']-512,lambda x:context_size(x,s))
-                else: raise ValueError('Достигнут лимит 16 шагов; продолжи отдельным сообщением')
+                self.run_task(j,s,messages)
             terminal_status='done'
+        except TaskPause as e: terminal_status='paused'; j['error']=str(e)
         except InterruptedError: terminal_status='stopped'; j['error']='Остановлено'
         except Exception as e:
             terminal_status='stopped' if stop.is_set() else 'failed'
             j['error']='Остановлено' if stop.is_set() else str(e)[:600]
         finally:
             timer.cancel()
-            if timed_out.is_set(): terminal_status='failed'; j['error']='Задача остановлена: лимит 10 минут. Результаты сохранены.'
+            if timed_out.is_set(): terminal_status='failed'; j['error']='Задача остановлена: лимит '+str(job_timeout//60)+' минут. Результаты сохранены.'
+            task=j.pop('_task',None)
+            if task is None:
+                try:task=persistent_tasks.load(self.journal,jid)
+                except ValueError:pass
+            if task is not None:
+                task['error']=j.get('error',''); task['elapsed']+=max(0,time.monotonic()-task.pop('_clock',time.monotonic()))
+                persistent_tasks.save(self.journal,task,terminal_status)
             self.journal.job(j,terminal_status,j.get('error',''))
             with self.lock:
                 for m in self.chat(pid,cid)['messages']:

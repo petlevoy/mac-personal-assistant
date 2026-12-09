@@ -42,7 +42,7 @@ class LocalModels:
     def __init__(self,root):
         self.root=pathlib.Path(root); self.folder=self.root/'models'; self.folder.mkdir(exist_ok=True)
         self.lock=threading.RLock(); self.process=None; self.log=None; self.port=0
-        self.key=secrets.token_hex(32); self.generation=0; self.loaded_context=0; self.profiles={}; self.loaded_profile=None
+        self.key=secrets.token_hex(32); self.generation=0; self.loaded_context=0; self.profiles={}; self.loaded_profile=None; self.projector=""
         self.state={'status':'idle','path':'','error':''}; self.downloads={}; self.known=[]
         self.index=self.root/'model-library.json'
         try:
@@ -80,7 +80,8 @@ class LocalModels:
                 self.process=None
             if self.log: self.log.close(); self.log=None
             self.state={'status':'idle','path':'','error':''}; self.port=0
-    def load(self,path,context=8192):
+    def load(self,path,context=8192,projector=""):
+        projector=gguf_info(projector)["path"] if projector else ""
         info=gguf_info(path); path=info['path']
         from context_budget import budget
         from harness import runtime_profile
@@ -93,14 +94,14 @@ class LocalModels:
             memory=int(subprocess.check_output(['/usr/sbin/sysctl','-n','hw.memsize']))
         if memory and info['size']>memory*.85: raise ValueError('Файл модели слишком велик для памяти Mac. Выбери меньшую модель или квантизацию.')
         with self.lock:
-            if self.state['status'] in ('loading','ready') and self.state['path']==path and self.loaded_context==context and self.loaded_profile==profile:
+            if self.state['status'] in ('loading','ready') and self.state['path']==path and self.loaded_context==context and self.loaded_profile==profile and self.projector==projector:
                 if self.state['status']=='loading' or (self.process is not None and self.process.poll() is None): return
-            self.close(); self.loaded_context=context; self.loaded_profile=profile; token=self.generation
+            self.close(); self.loaded_context=context; self.loaded_profile=profile; self.projector=projector; token=self.generation
             if path not in self.known: self.known.append(path)
             self.load_started=time.monotonic()
             self.persist(); self.state={'status':'loading','path':path,'error':'','size':info['size']}
-            threading.Thread(target=self._load,args=(path,context,token,profile),daemon=True).start()
-    def _load(self,path,context,token,profile=None):
+            threading.Thread(target=self._load,args=(path,context,token,profile,projector),daemon=True).start()
+    def _load(self,path,context,token,profile=None,projector=""):
         from harness import runtime_profile
         profile=runtime_profile(profile)
         try:
@@ -112,8 +113,10 @@ class LocalModels:
                 self.log=(self.root/'model-runtime.log').open('wb')
                 args=[str(binary),'-m',path,'--host','127.0.0.1','--port',str(port),'--api-key',self.key,
                       '-c',str(context),'-b',str(profile['batch']),'-ub',str(profile['ubatch']),'--parallel','1','--jinja','--alias','local-model','--no-webui']
+                if projector: args += ['--mmproj',projector]
                 if profile['gpuLayers'] is not None: args+=['-ngl',str(profile['gpuLayers'])]
                 self.state['runtimeProfile']=dict(profile)
+                self.state['projector']=projector
                 self.process=subprocess.Popen(args,stdout=self.log,stderr=subprocess.STDOUT,cwd=str(self.root))
                 proc=self.process; self.port=port
             for _ in range(900):
@@ -150,8 +153,8 @@ class LocalModels:
         with self.lock:
             path=self.state.get('path',''); self.close()
             self.state={'status':'error','path':path,'error':str(error)[:1000],'generationVerified':False}
-    def endpoint(self,path,context,stop):
-        self.load(path,context)
+    def endpoint(self,path,context,stop,projector=""):
+        self.load(path,context,projector=projector)
         for _ in range(4600):
             if stop.is_set(): raise InterruptedError('Остановлено')
             with self.lock:

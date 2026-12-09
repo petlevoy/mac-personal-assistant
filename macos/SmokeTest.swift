@@ -482,15 +482,23 @@ extension View {
             let base = CommandLine.arguments[flag + 1]
             _ = try await model.api("/settings", ["mode":"cloud", "provider":"openai", "baseURL":base, "model":"settings-stream-fixture", "toolsEnabled":false])
             try await model.refresh()
+            _ = try await model.api("/settings", ["visionEnabled":false,"visionModel":"/fixture/vision.gguf","visionProjector":"/fixture/mmproj.gguf","visionContext":8192])
+            try await model.refresh()
+            try require(model.snapshot?.settings.visionModel == "/fixture/vision.gguf" && model.snapshot?.settings.visionProjector == "/fixture/mmproj.gguf" && model.snapshot?.settings.visionContext == 8192, "vision settings decode independently of text and FLUX")
             let initialSettings = try JSONSerialization.data(withJSONObject: (try await model.api("/state"))["settings"] ?? [:], options: .sortedKeys)
             try await clickControl("settings.open")
             guard let idleSheet = window.sheets.first else { throw AppError(message: "Settings did not open for cancel test") }
+            guard let closeControl=SmokeControlView.controls.object(forKey:"settings.close"), let saveControl=SmokeControlView.controls.object(forKey:"settings.save") else { throw AppError(message:"Settings action row missing") }
+            let closeFrame=closeControl.convert(closeControl.bounds,to:nil), saveFrame=saveControl.convert(saveControl.bounds,to:nil)
+            try require(abs(closeFrame.midY-saveFrame.midY)<8 && closeFrame.maxX<=saveFrame.minX+8 && saveFrame.minX-closeFrame.maxX<40,"one Close control is adjacent to Save in the bottom action row")
+            try require(SmokeControlView.controls.object(forKey:"settings.cancel")==nil,"duplicate settings cancel control removed")
+            if !CommandLine.arguments.contains("--skip-capture") { try capture("settings-actions",idleSheet) }
             // This checkbox is a local draft. Dismissing must not call save or alter the backend.
             try await clickControl("settings.tools", in: idleSheet)
             let draftValue = SmokeControlView.controls.object(forKey: "settings.tools")?.testValue
             try require(draftValue == "on", "mouse edits tools checkbox in unsaved settings draft")
             try await clickControl("settings.close", in: idleSheet)
-            try require(!model.settingsShown && window.sheets.isEmpty, "settings top Close responds to mouse and dismisses unsaved edits")
+            try require(!model.settingsShown && window.sheets.isEmpty, "settings bottom Close responds to mouse and dismisses unsaved edits")
             let cancelledSettings = try JSONSerialization.data(withJSONObject: (try await model.api("/state"))["settings"] ?? [:], options: .sortedKeys)
             try require(initialSettings == cancelledSettings, "cancelled settings draft does not change saved backend parameters")
             model.draft = "Continue streaming while I open and close settings"
@@ -505,7 +513,7 @@ extension View {
             try await clickControl("settings.open")
             guard let busySheet = window.sheets.first else { throw AppError(message: "Settings did not open during generation") }
             if !CommandLine.arguments.contains("--skip-capture") { try capture("settings-busy", busySheet) }
-            try await clickControl("settings.cancel", in: busySheet)
+            try await clickControl("settings.close", in: busySheet)
             try await model.refresh()
             try require(!model.settingsShown && window.sheets.isEmpty, "mouse closes settings without saving while generation is active")
             try require(model.snapshot?.jobs.first(where: { $0.id == active.id })?.status == "running", "closing settings does not stop the running generation")
@@ -534,6 +542,21 @@ extension View {
             try require(model.snapshot?.jobs.first(where: { $0.id == active.id })?.status == "done", "same generation completes after settings dismissal")
             try require((model.snapshot?.engine?.metrics.firstTextSeconds ?? 0)>0 && model.snapshot?.engine?.metrics.tokensPerSecond == nil, "native metrics show measured first text and no invented tokens per second")
             try require(model.chat?.messages.last?.content.contains("STREAM_COMPLETED") == true, "remaining streaming response reaches chat after closing settings")
+            model.chatID=queued.chatID
+            try await model.refresh()
+            try require(model.snapshot?.tasks?.first(where: { $0.id == queued.id })?.status == "stopped", "cancelled task remains durable and explicitly stopped")
+            try await Task.sleep(nanoseconds:300_000_000)
+            if !CommandLine.arguments.contains("--skip-capture") { try capture("task-resume", window) }
+            try await clickControl("task.resume")
+            for _ in 0..<180 {
+                try await Task.sleep(nanoseconds:100_000_000)
+                try await model.refresh()
+                if model.snapshot?.jobs.first(where: { $0.id == queued.id })?.status == "done" { break }
+            }
+            try require(model.snapshot?.jobs.first(where: { $0.id == queued.id })?.status == "done", "native Resume button completes the saved task without another prompt")
+            try require(model.chat?.messages.filter { $0.role == "user" }.count == 1, "Resume does not insert a duplicate user prompt")
+            try require(model.chat?.messages.last?.content.contains("STREAM_COMPLETED") == true, "resumed task delivers its result in the original chat")
+
         }
         if let flag=CommandLine.arguments.firstIndex(of:"--documents-smoke-base"),CommandLine.arguments.count>flag+1 {
             let base=CommandLine.arguments[flag+1]
@@ -623,6 +646,10 @@ extension View {
             _ = try await model.api("/settings",["provider":"local","mode":"offline","model":"","imageLocalModel":""])
             try await model.refresh()
         }
+        _ = try await model.api("/settings", ["imageArchitecture":"flux","imageClipL":"/fixture/clip_l.safetensors","imageT5XXL":"/fixture/t5xxl.gguf","imageVAE":"/fixture/ae.safetensors","imageGuidance":3.5,"imageRefinePrompt":true])
+        try await model.refresh()
+        try require(model.snapshot?.settings.imageArchitecture == "flux" && model.snapshot?.settings.imageClipL == "/fixture/clip_l.safetensors" && model.snapshot?.settings.imageT5XXL == "/fixture/t5xxl.gguf" && model.snapshot?.settings.imageVAE == "/fixture/ae.safetensors" && model.snapshot?.settings.imageGuidance == 3.5 && model.snapshot?.settings.imageRefinePrompt == true, "FLUX component settings and sequential prompt switch decode")
+        _ = try await model.api("/settings", ["imageArchitecture":"sd","imageClipL":"","imageT5XXL":"","imageVAE":""])
         if let flag = CommandLine.arguments.firstIndex(of: "--local-image-smoke-model"), CommandLine.arguments.count > flag + 1 {
             let modelPath=CommandLine.arguments[flag + 1]
             _ = try await model.api("/settings", ["mode":"offline","provider":"local","model":"","imageEnabled":true,"imageProvider":"local","imageLocalModel":modelPath,"imageCompute":"auto","imageWidth":256,"imageHeight":256,"imageSteps":1,"imageCFG":1])

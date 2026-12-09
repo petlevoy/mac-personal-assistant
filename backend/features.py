@@ -123,6 +123,8 @@ class Features:
                 self.local=LocalModels(self.root)
                 from harness import Journal
                 self.journal=Journal(self.root)
+                import persistent_tasks
+                persistent_tasks.initialize(self.journal)
                 self.data=data; self.jobs={}; self.pending={}; self.responses={}; self.save()
             return {'backup':str(backup),'previousData':str(old),'notice':'Внешние папки отключены; выбери их снова. MCP выключены до явного включения.'}
     def search_web(self,query):

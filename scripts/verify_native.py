@@ -27,7 +27,8 @@ app = pathlib.Path(sys.argv[1]).resolve()
 report = pathlib.Path(sys.argv[2]).resolve()
 command = [str(app / 'Contents/MacOS/PersonalAssistant'), '-ApplePersistenceIgnoreState', 'YES', '--smoke-test', str(report)]
 if '--launchservices' in sys.argv:
-    command = ['/usr/bin/open', '-n', '-F', '-W', '-a', str(app), '--args', '-ApplePersistenceIgnoreState', 'YES', '--smoke-test', str(report), '--skip-capture','--skip-keychain']
+    command = ['/usr/bin/open', '-n', '-F', '-W', '-a', str(app), '--args', '-ApplePersistenceIgnoreState', 'YES', '--smoke-test', str(report), '--skip-keychain']
+    if '--capture' not in sys.argv: command += ['--skip-capture']
 if '--language' in sys.argv:
     language=sys.argv[sys.argv.index('--language')+1]
     assert language in ('en','ru','fr')
@@ -36,7 +37,7 @@ command += ['--settings-busy-smoke-base', fixture_base]
 if '--skip-keychain' in sys.argv: command += ['--skip-keychain']
 proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 try:
-    stdout, stderr = proc.communicate(timeout=120)
+    stdout, stderr = proc.communicate(timeout=180)
 except subprocess.TimeoutExpired:
     proc.terminate()
     stdout, stderr = proc.communicate(timeout=10)

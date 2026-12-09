@@ -132,7 +132,8 @@ Automated provider tests use a mock; live paid generation is not yet verified. N
 «Настройки → Модель → Генерация изображений»: включить, выбрать «На этом Mac»,
 указать полный checkpoint SD 1.x / SD 2.x / SDXL (.safetensors или GGUF для
 stable-diffusion.cpp), сохранить. Это отдельная модель, не файл текстовой LLM.
-Веса в DMG не входят. Отдельные UNet/LoRA и FLUX/SD3 с отдельными компонентами
+Веса в DMG не входят. Начиная с 0.4.9 поддержана настройка FLUX.1 с отдельными
+компонентами (см. Sequential local images ниже). SD3 и произвольные UNet/LoRA
 этим интерфейсом не поддержаны; поддержка архитектуры не определяется расширением.
 
 Встроенный CPU/Metal runtime этой сборки требует **macOS 26+**. Остальные функции
@@ -140,7 +141,9 @@ stable-diffusion.cpp), сохранить. Это отдельная модел�
 использует CPU: paravirtual Metal не выполнил проверочный SD-граф. На физическом Mac
 авто-режим предоставляет выбор устройства движку; физический Metal ещё не проверен.
 
-Напиши запрос в чате и нажми **«Нарисовать»**. Текстовая модель и API не нужны.
+Напиши запрос в чате и нажми **«Нарисовать»**. Без выбранной текстовой модели
+используется точный запрос; в 0.4.9 включена подготовка задания выбранной встроенной
+текстовой моделью (можно отключить). Облачный API не нужен.
 Картинка появится вложением с предпросмотром, открытием и сохранением. Можно также
 поручить generate_image текстовой модели, поддерживающей инструменты. В офлайн-режиме
 локальный генератор доступен; сеть его процессу и потомкам запрещена sandbox-exec.
@@ -230,3 +233,71 @@ Verification: `tests/test_engines.py` covers protocol/tool deltas, FIFO, queued 
 cancellation, settings guards, lifecycle protocol and missing usage. Native smoke covers
 sending a second chat into the queue, cancellation and metrics decoding. Run
 `scripts/verify_engine_metrics.py <app> <existing GGUF>` for real-model load/RSS/usage/unload.
+
+## Sequential local images (0.4.9)
+
+The Draw button can use the selected **bundled local** text model to prepare an
+English image prompt from the current conversation. Enable “Text model prepares
+the image prompt” in image settings (default on). With no text model selected or
+this switch off, Draw uses the exact input. An external Ollama/API model cannot
+be automatically unloaded by this workflow: turn prompt preparation off or select
+the bundled model. Other applications/processes are never stopped.
+
+The prompt/tool call is saved before the owned text runtime exits. The image
+runtime starts only after that exit and is a one-shot child, terminated and reaped
+on completion, cancellation or error. It does not keep weights resident. The next
+text message reloads the text model and uses the saved conversation. A local
+`generate_image` tool result also ends that chat turn without reloading the LLM
+just to narrate the result or guess a failure cause.
+
+For **FLUX.1 dev/schnell**, choose the FLUX.1 model type and supply four local files:
+
+- Diffusion model: FLUX.1 GGUF or safetensors (`--diffusion-model`, **not** `-m`).
+- CLIP-L text encoder (`--clip_l`).
+- T5-XXL text encoder, including quantized T5 GGUF (`--t5xxl`).
+- The FLUX.1 VAE / `ae.safetensors` (`--vae`).
+
+CFG and distilled guidance are separate settings. Selecting FLUX starts CFG at 1
+and guidance at 3.5. Weights are not included or automatically downloaded. Network
+access remains denied for the image child. VAE tiling, mmap and weight offload are
+used for FLUX; these reduce some allocations but do not guarantee any RAM budget.
+
+Preflight checks bounded tensor headers, recognizes component families and rejects
+missing/wrong components before unloading the text model. This **is not proof of
+complete weights, shape compatibility or successful inference**. Only a successful
+runtime test establishes that a particular configuration works. Diagnostics keep
+the last prompt, actual command, exit information, elapsed time and sampled peak
+child RSS. RSS is **not** total unified/GPU memory. A generic exit code or Metal
+compilation line is not reported as proof of out-of-memory.
+
+Release verification uses `scripts/verify_sequential_images.py` with the available
+Qwen3-0.6B and SD fixture on an 8 GB Mac VM. That checks the real sequential
+lifecycle and history restoration, **not FLUX generation or capacity on a 36 GB Mac**.
+
+Settings in 0.4.9 has one **Close** button, adjacent to **Save** in the bottom
+row. Close/Escape discard unsaved form edits without interrupting generation;
+Save and Save-and-close retain their separate actions. Native smoke verification
+checks placement, mouse dismissal and unchanged backend settings while idle/busy.
+
+## 0.5.0 — local image understanding
+
+Settings → Vision accepts a local multimodal GGUF and its matching mmproj GGUF.
+Images are imported as persistent project attachments and supplied to the vision
+model as real image data, not OCR text. PNG/JPEG/WebP backend input is supported;
+the native importer normalizes supported image formats, including HEIC, to oriented
+PNG. Limits: 12 MB per input/normalized image, 40 megapixels in native normalization,
+4 images per message. Attach PDF pages as images for visual analysis; ordinary PDF
+import remains text/OCR.
+
+The first message with image attachments is analyzed automatically, including when
+text-model tool calling is disabled. `analyze_image(path, question)` enables later
+visual questions or inspection of project images. With tools disabled, reattach the
+image for a new visual inspection. Vision uses the owned local llama-server and
+unloads it before text generation resumes. FLUX is unrelated and not required.
+
+Verified Linux fixture pair: ggml-org/Qwen3-VL-2B-Instruct-GGUF,
+`Qwen3-VL-2B-Instruct-Q8_0.gguf` and
+`mmproj-Qwen3-VL-2B-Instruct-Q8_0.gguf`, llama.cpp b13007. Correct responses on simple
+colored-shape layout and labeled revenue bar-chart fixtures are not a benchmark for
+complex photos/charts. Native build/inference verification is tracked in
+`../../vision-20261208/COMPLETION.md`.
